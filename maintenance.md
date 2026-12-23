@@ -49,4 +49,4 @@ The Hide menu button relies on the CSS `:has()` selector, and the header alignme
 
 ## 7. Record it
 
-Add an entry to changes.md for anything you changed, in the same format as the others.
+Add an entry to `CHANGELOG.md` for anything you changed, in the same format as the others.

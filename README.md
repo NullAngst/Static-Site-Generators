@@ -406,7 +406,7 @@ Every tool has a **Publish** button that builds the site and uploads it in one s
 - **rsync over SSH** (default, recommended). Only sends what changed, so repeat publishes take a second or two. Needs `rsync` and `ssh` on your machine.
 - **SFTP**, using the OpenSSH `sftp` client.
 - **FTPS and FTP**, handled by Python itself. FTPS checks the server certificate by default, with an option to accept a self-signed one. Plain FTP sends your password and files in the clear.
-- **git push**, for GitHub Pages, GitLab Pages, or a bare repository on your server with a `post-receive` hook that checks the files out into the web root.
+- **git push**, for GitHub Pages, GitLab Pages, or a bare repository on your server with a `post-receive` hook that checks the files out into the web root. The sources stay out of the repository unless you tick **Include the hidden source folder**. Untick it again and the next push removes them, but OLDER COMMITS STILL HOLD THEM.
 - **Copy to a local folder**, for a path on this machine or a mounted share.
 
 ### What gets published
@@ -445,7 +445,7 @@ With the podcast module on, a publish does a few more things, in this order:
 3. When the audio lives on a separate media host, it sends the audio there first, then asks the media base URL for every episode's file. Any that does not answer with the right size stops the publish before the feed goes anywhere.
 4. It sends the site with the feed files last, so the feed never points at audio that is not up yet. rsync does this in two runs (the second sends only the feed and never deletes anything), the other methods sort the feed to the end of the upload, and git sends everything in one commit.
 5. The live check asks the server for each new episode's audio and the show art (status 200, the right length, and byte-range support, which Apple needs for seeking) and fetches the live feed to compare it with the one just built. Problems are warnings in the log. When the audio comes back through Cloudflare's proxy, the log points at Cloudflare's CDN terms, which let it limit sites that serve a lot of audio that way; R2 or a DNS-only subdomain for the audio avoids that.
-6. When the feed changed, it pings Podcast Index (no key needed) so apps that read from it update quickly, and the WebSub hub if that is switched on. A failed ping is only a warning.
+6. When the feed changed, it pings Podcast Index (no key needed) so apps that read from it update quickly, and the WebSub hub if that is switched on. A failed ping is only a warning, and it goes again with the next publish.
 7. The first time, it locks the feed address.
 
 **Where the audio lives** is a show setting. **With the site**, the default, the files sit in `podcast/audio/` and go out with every publish. A **separate media host** takes a media base URL, such as `https://media.example.com/podcast/`, and its own upload target: rsync, SFTP, FTPS, FTP, a local folder, or **rclone**, which covers Cloudflare R2, Backblaze B2, S3 and the rest without the app holding any cloud keys. Set the remote up once with `rclone config`, then give a target such as `r2:my-bucket/podcast`. The media host is never mirrored: old files stay until **Remove unused audio from the media host**, which lists them and asks first. Its password, if any, is saved apart from the site's, and the `SITEFORGE_MEDIA_PASSWORD` or `PODCASTGEN_MEDIA_PASSWORD` environment variable works too.
@@ -486,7 +486,7 @@ Stated plainly so you can decide whether these fit:
 - **One of each module.** SiteForge has one blog, one wiki and one library per site, in the fixed folders `blog/`, `wiki/` and `stories/` (apart from the root option described above). Only the names readers see can be changed.
 - **Shallow wikis.** Sections are one level deep, in both SiteForge and WikiGen.
 - **Deleting is permanent in SiteGen.** SiteForge, WikiGen and StoryGen move anything you delete into a trash folder inside the sources folder. SiteGen removes deleted pages and posts outright.
-- **Full rebuilds.** Every save rebuilds the whole site. SiteForge, WikiGen and StoryGen skip rewriting unchanged files, which keeps rsync and git publishes small, but very large sites rebuild more slowly.
+- **Full rebuilds.** Every save rebuilds the whole site. The tools skip rewriting unchanged files, which keeps rsync and git publishes small, but very large sites rebuild more slowly.
 - **Markdown subset.** The renderer does not cover everything in CommonMark.
 - **SEO preview.** SiteForge does not have SiteGen's search-result preview in the SEO panel; it keeps the description character counter.
 - **Word counts.** They are calculated from the rendered text, so they differ slightly from a word processor's.
