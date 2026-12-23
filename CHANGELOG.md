@@ -15,7 +15,7 @@ Format: [Better Changelogs](https://github.com/NullAngst/Better_Changelogs)
 * Fixed a slow preview landing on top of a newer one.
 * Fixed SiteForge's menu editor bringing back edits you had discarded.
 * Fixed the publish log stopping after 800 lines, in the editor and with `--publish`, so the end of a large publish and the reason for a failure never showed.
-* Fixed SiteGen sending every page on every publish. It rewrote every file on each build, so all of them counted as changed. Its feed now carries the newest post's date as its build date.
+* Fixed SiteGen sending nearly the whole site on every publish. It rewrote its pages on each build, so they all counted as changed. Its feed now carries the newest post's date as its build date.
 * Fixed SiteGen replacing a `sitemap.xml` you wrote yourself, and stopping with a traceback when its settings file is damaged.
 * Fixed git publishing leaving the podcast audio out for good after a move from a separate media host back to the site. If an older version added the line to `.gitignore`, the log now tells you which line to remove.
 * Fixed `--publish` getting in the way of an open editor. It deleted an audio upload in progress and the files of a publish already running.
