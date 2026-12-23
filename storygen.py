@@ -57,6 +57,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import traceback
 import unicodedata
 import webbrowser
@@ -142,11 +143,25 @@ def md_files(folder):
     return [f for f in folder.glob("*.md") if not f.is_symlink() and f.is_file()]
 
 
+def xml_ok(text):
+    """Drop the control characters XML cannot hold in any form. One of them, pasted into a post from a
+    terminal or a PDF, would make the whole feed unreadable."""
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", "", text)
+
+
 def read_text(path):
+    """A text file, or "" when there is none. Files written outside the editor can start with a byte
+    order mark, or come from an older Windows editor and not be UTF-8 at all. Those are read as
+    Windows-1252, since one such file must not stop the whole site from opening."""
     try:
-        return path.read_text(encoding="utf-8")
+        data = path.read_bytes()
     except FileNotFoundError:
         return ""
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = data.decode("cp1252", "replace")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def clean_date(s):
@@ -214,6 +229,8 @@ INLINE_TAGS = set(
 
 LIST_RE = re.compile(r"^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$")
 HR_RE = re.compile(r"^\s{0,3}([-*_])(?:\s*\1){2,}\s*$")
+# (address "title") after a link's text. The address may hold a pair of brackets, as in Foo_(bar).
+LINK_TARGET = r'\(\s*<?((?:\([^()\s>]*\)|[^)\s>])+)>?(?:\s+"([^"]*)")?\s*\)'
 HEAD_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$")
 FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})\s*([\w+#.-]*).*$")
 QUOTE_RE = re.compile(r"^\s{0,3}>\s?(.*)$")
@@ -356,9 +373,12 @@ class Markdown:
     # ---- blocks
     def unique_id(self, text):
         base = slugify(re.sub(r"<[^>]+>", "", text)) or "section"
-        n = self.ids.get(base, 0)
-        self.ids[base] = n + 1
-        return base if n == 0 else "%s-%d" % (base, n)
+        hid, n = base, 0
+        while hid in self.ids:
+            n += 1
+            hid = "%s-%d" % (base, n)
+        self.ids[hid] = True
+        return hid
 
     def starts_block(self, line, para=False):
         if FENCE_RE.match(line) or HEAD_RE.match(line) or HR_RE.match(line) or QUOTE_RE.match(line):
@@ -457,8 +477,10 @@ class Markdown:
         items = []
         loose = False
 
-        def is_sibling(mm):
-            return bool(mm) and len(mm.group(1)) == base and mm.group(2)[0].isdigit() == ordered
+        def is_sibling(line, mm):
+            # A rule such as * * * looks like one more bullet, but it ends the list.
+            return (bool(mm) and not HR_RE.match(line) and len(mm.group(1)) == base
+                    and mm.group(2)[0].isdigit() == ordered)
 
         while i < n:
             line = lines[i]
@@ -470,7 +492,7 @@ class Markdown:
                     break
                 nxt = lines[j]
                 ind = len(nxt) - len(nxt.lstrip())
-                if is_sibling(LIST_RE.match(nxt)):
+                if is_sibling(nxt, LIST_RE.match(nxt)):
                     loose = True
                     i = j
                     continue
@@ -481,7 +503,7 @@ class Markdown:
                 break
             m = LIST_RE.match(line)
             ind = len(line) - len(line.lstrip())
-            if is_sibling(m):
+            if is_sibling(line, m):
                 items.append({"first": m.group(3), "width": base + len(m.group(2)) + 1, "lines": []})
                 i += 1
                 continue
@@ -565,6 +587,14 @@ class Markdown:
             stash.append(s)
             return "\x00%d\x00" % (len(stash) - 1)
 
+        def plain(s):
+            """Text on its way into an attribute, with stashed code spans and escapes put back as bare
+            characters. Left in, they would be restored after the attribute was escaped, and a quote
+            inside one could close it and add attributes the sanitizer never saw."""
+            while "\x00" in s:
+                s = re.sub(r"\x00(\d+)\x00", lambda m: _unescape(re.sub(r"<[^>]+>", "", stash[int(m.group(1))])), s)
+            return s
+
         # code spans
         text = re.sub(r"(`+)(.+?)\1", lambda m: keep("<code>%s</code>" % esc(m.group(2).strip())), text, flags=re.S)
         # backslash escapes
@@ -572,33 +602,33 @@ class Markdown:
         # autolinks
         text = re.sub(
             r"<((?:https?://|mailto:)[^\s<>]+)>",
-            lambda m: keep('<a href="%s">%s</a>' % (attr(m.group(1)), esc(m.group(1)))),
+            lambda m: keep('<a href="%s">%s</a>' % (attr(plain(m.group(1))), esc(plain(m.group(1))))),
             text,
         )
 
         # inline html (whitelisted tags only)
         def tag(m):
             if m.group(1).lower() in INLINE_TAGS:
-                return keep(self.raw(m.group(0)))
+                return keep(self.raw(plain(m.group(0))))
             return m.group(0)
 
         text = re.sub(r"</?([a-zA-Z][\w-]*)(?:\s[^<>]*)?/?>", tag, text)
 
         # images
         def img(m):
-            alt = re.sub(r"\x00\d+\x00", "", m.group(1))
-            title = ' title="%s"' % attr(m.group(3)) if m.group(3) else ""
-            return keep('<img src="%s" alt="%s"%s loading="lazy">' % (attr(fix_url(m.group(2), self.prefix)), attr(alt), title))
+            title = ' title="%s"' % attr(plain(m.group(3))) if m.group(3) else ""
+            return keep('<img src="%s" alt="%s"%s loading="lazy">'
+                        % (attr(fix_url(plain(m.group(2)), self.prefix)), attr(plain(m.group(1))), title))
 
-        text = re.sub(r'!\[([^\]]*)\]\(\s*<?([^)\s>]+)>?(?:\s+"([^"]*)")?\s*\)', img, text)
+        text = re.sub(r'!\[([^\]]*)\]' + LINK_TARGET, img, text)
 
         # links
         def link(m):
-            title = ' title="%s"' % attr(m.group(3)) if m.group(3) else ""
+            title = ' title="%s"' % attr(plain(m.group(3))) if m.group(3) else ""
             inner = self._inline(m.group(1), stash)
-            return keep('<a href="%s"%s>%s</a>' % (attr(fix_url(m.group(2), self.prefix)), title, inner))
+            return keep('<a href="%s"%s>%s</a>' % (attr(fix_url(plain(m.group(2)), self.prefix)), title, inner))
 
-        text = re.sub(r'\[([^\]]+)\]\(\s*<?([^)\s>]+)>?(?:\s+"([^"]*)")?\s*\)', link, text)
+        text = re.sub(r'\[([^\]]+)\]' + LINK_TARGET, link, text)
 
         text = esc_text(text)
         text = re.sub(r"\*\*\*(?=\S)(.+?)(?<=\S)\*\*\*", r"<strong><em>\1</em></strong>", text, flags=re.S)
@@ -2189,6 +2219,7 @@ def reading_time(words, wpm):
 
 def clean_genres(raw, known=None):
     items = raw if isinstance(raw, list) else str(raw or "").split(",")
+    known_by = {slugify(k): k for k in sorted(known or [])}  # a spelling another story uses wins
     out, seen = [], {}
     for g in items:
         g = re.sub(r"\s+", " ", str(g)).strip(" ,")[:40]
@@ -2198,12 +2229,7 @@ def clean_genres(raw, known=None):
         if key in seen:
             continue
         seen[key] = True
-        out.append(g)
-    if known:
-        for g in out:
-            for k in known:
-                if slugify(k) == slugify(g) and k != g:
-                    out[out.index(g)] = k
+        out.append(known_by.get(key, g))
     return out[:8]
 
 
@@ -2282,7 +2308,10 @@ class Library:
         self.save_cfg()
         self.build()
 
+    undo = None  # the settings as they were before the request being handled, until something is saved
+
     def save_cfg(self):
+        self.undo = None
         write_text(self.meta / "config.json", json.dumps(self.cfg, indent=2, ensure_ascii=False) + "\n")
 
     def normalize(self):
@@ -2832,7 +2861,7 @@ class Library:
         items = []
         for s, c in self.recent_chapters(cfg, 50):
             link = "%s/%s/%s.html" % (url, s["slug"], c["slug"])
-            body = Markdown(url + "/").render(read_text(self.chapter_md(s["slug"], c["slug"])))
+            body = Markdown(url + "/").render(strip_title_h1(read_text(self.chapter_md(s["slug"], c["slug"])), c["title"]))
             when = email.utils.format_datetime(
                 datetime.datetime.combine(datetime.date.fromisoformat(c["date"]), datetime.time(12, 0),
                                           tzinfo=datetime.timezone.utc))
@@ -2844,7 +2873,7 @@ class Library:
                    _escape(link, quote=False), when, _escape(s["title"], quote=False),
                    _escape(auto_summary(body), quote=False), body.replace("]]>", "]]]]><![CDATA[>"))
             )
-        return (
+        return xml_ok(
             '<?xml version="1.0" encoding="UTF-8"?>\n'
             '<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" '
             'xmlns:atom="http://www.w3.org/2005/Atom">\n<channel>\n'
@@ -3071,7 +3100,7 @@ class Library:
                                "Delete the chapters first, or leave it as chaptered.")
             s["kind"] = d["kind"]
         if "genres" in d:
-            known = {g for st in self.cfg["stories"] for g in st.get("genres", [])}
+            known = {g for st in self.cfg["stories"] if st is not s for g in st.get("genres", [])}
             s["genres"] = clean_genres(d.get("genres"), known)
         if "draft" in d:
             s["draft"] = bool(d.get("draft"))
@@ -3354,7 +3383,8 @@ class Library:
 DEPLOY_METHODS = ("rsync", "sftp", "ftp", "ftps", "git", "folder")
 PASSWORD_ENV = APP.upper() + "_PASSWORD"
 PUBLISH_DOTFILES = (".htaccess", ".well-known")
-JOB = {"running": False, "ok": None, "what": "", "lines": [], "started": "", "proc": None, "cancel": False}
+# base counts the log lines already dropped from the front, so a reader's position stays right.
+JOB = {"running": False, "ok": None, "what": "", "lines": [], "base": 0, "started": "", "proc": None, "cancel": False}
 JOB_LOCK = threading.Lock()
 
 _CTRL = re.compile(r"[\x00-\x1f\x7f]")
@@ -3480,7 +3510,10 @@ def mirror_path_is_dangerous(path):
 def job_say(line):
     with JOB_LOCK:
         JOB["lines"].append(str(line).rstrip("\r\n"))
-        del JOB["lines"][:-800]
+        extra = len(JOB["lines"]) - 800
+        if extra > 0:
+            del JOB["lines"][:extra]
+            JOB["base"] += extra
 
 
 def job_status(since=0):
@@ -3490,7 +3523,7 @@ def job_status(since=0):
         since = 0
     with JOB_LOCK:
         return {"running": JOB["running"], "ok": JOB["ok"], "what": JOB["what"],
-                "total": len(JOB["lines"]), "lines": JOB["lines"][since:]}
+                "total": JOB["base"] + len(JOB["lines"]), "lines": JOB["lines"][max(0, since - JOB["base"]):]}
 
 
 def job_cancelled():
@@ -3525,6 +3558,7 @@ def run_stream(cmd, env=None, cwd=None):
             job_say(line)
         return p.wait()
     finally:
+        p.stdout.close()
         with JOB_LOCK:
             JOB["proc"] = None
         if job_cancelled():
@@ -3627,8 +3661,13 @@ def stage(site, files):
     base = site.meta / "staging"
     base.mkdir(parents=True, exist_ok=True)
     for old in base.iterdir():
-        # Only one publish runs at a time, so anything here is left over from a crash.
-        if old.is_dir() and not old.is_symlink():
+        # Left over from a crash, unless it is younger than a day: another copy of the tool, such as
+        # a cron job next to the open editor, may be publishing from it right now.
+        try:
+            stale = old.is_dir() and not old.is_symlink() and time.time() - old.stat().st_mtime > 86400
+        except OSError:
+            continue
+        if stale:
             shutil.rmtree(old, ignore_errors=True)
     tmp = Path(tempfile.mkdtemp(prefix="publish-", dir=str(base)))
     kept, copied = [], 0
@@ -3991,6 +4030,20 @@ def git_cmd(*args):
             "-c", "protocol.ext.allow=never", "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=60"] + list(args)
 
 
+GIT_MARK = "# Added by the Publish panel, since this folder is published somewhere else:"
+
+
+def without_marked(text):
+    """The lines of a .gitignore minus the folders an earlier publish left out under GIT_MARK."""
+    out, skip = [], False
+    for line in text.rstrip("\n").split("\n"):
+        if skip or line == GIT_MARK:
+            skip = line == GIT_MARK
+            continue
+        out.append(line)
+    return out
+
+
 def deploy_git(site, dep, password, dry, exclude=()):
     if not shutil.which("git"):
         raise ApiError("git is not installed on this machine.")
@@ -4006,20 +4059,25 @@ def deploy_git(site, dep, password, dry, exclude=()):
             raise ApiError("git init failed.")
     ignore = site.root / ".gitignore"
     current = read_text(ignore)
+    lines = without_marked(current)
     if dep.get("include_sources"):
+        lines = [x for x in lines if x.strip() != META_DIR + "/"]  # there from when they were left out
         wanted = [META_DIR + "/secret.json", META_DIR + "/secret.json.tmp", META_DIR + "/published.json",
                   META_DIR + "/media-secret.json", META_DIR + "/staging/", META_DIR + "/podcast/incoming/"]
     else:
         wanted = [META_DIR + "/"]
-    wanted += ["/" + e.strip("/") + "/" for e in exclude]
-    add = [w for w in wanted if w not in current.split("\n")]
-    if add:
-        write_text(ignore, (current.rstrip("\n") + "\n" if current.strip() else "") + "\n".join(add) + "\n")
-    run_stream(git_cmd("rm", "-r", "-q", "--cached", "--ignore-unmatch", META_DIR + "/secret.json",
-                       META_DIR + "/media-secret.json"), cwd=root, env=env)
+    lines += [w for w in wanted if w not in lines]
     for e in exclude:
-        # Ignoring a folder does not untrack files already committed, so take them out of the index.
-        run_stream(git_cmd("rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", e.strip("/")), cwd=root, env=env)
+        if "/" + e.strip("/") + "/" not in lines:
+            lines += [GIT_MARK, "/" + e.strip("/") + "/"]
+    text = "\n".join(lines).strip("\n") + "\n"
+    if text != current:
+        write_text(ignore, text)
+    # Ignoring a file does not untrack one already committed, so take them out of the index. -f, since
+    # an earlier dry run may have staged another version; with --cached the files on disk are not touched.
+    private = [META_DIR + "/secret.json", META_DIR + "/media-secret.json"] if dep.get("include_sources") else [META_DIR]
+    for e in private + [e.strip("/") for e in exclude]:
+        run_stream(git_cmd("rm", "-r", "-f", "-q", "--cached", "--ignore-unmatch", "--", e), cwd=root, env=env)
     if run_stream(git_cmd("add", "-A"), cwd=root, env=env) != 0:
         raise ApiError("git add failed.")
     if dry:
@@ -4174,7 +4232,9 @@ def test_deploy(site, dep, password):
     elif method == "folder":
         dest = Path(dep["path"]).expanduser()
         job_say("%s: %s" % (dest, "exists" if dest.is_dir() else "does not exist yet, it will be created"))
-        parent = dest if dest.is_dir() else dest.parent
+        parent = dest
+        while not parent.is_dir() and parent != parent.parent:
+            parent = parent.parent  # a publish creates every missing folder on the way
         if not os.access(str(parent), os.W_OK):
             raise ApiError("No permission to write to %s" % parent)
         job_say("Writable.")
@@ -4221,7 +4281,7 @@ def start_publish(site, d, dry=False, test=False):
         raise ApiError(problem)
     what = "Testing the connection" if test else ("Dry run" if dry else "Publishing")
     with JOB_LOCK:
-        JOB.update(running=True, ok=None, what=what, lines=[], proc=None, cancel=False,
+        JOB.update(running=True, ok=None, what=what, lines=[], base=0, proc=None, cancel=False,
                    started=datetime.datetime.now().isoformat(" ", "seconds"))
     job_say("%s (%s) at %s" % (what, dep["method"], JOB["started"]))
     if problem:
@@ -4435,8 +4495,6 @@ def api(method, route, query, h):
         return job_status(q.get("since", ["0"])[0])
     if parts == ["publish", "cancel"] and method == "POST":
         return cancel_publish()
-    if parts == ["publish", "cancel"] and method == "POST":
-        return cancel_publish()
     raise ApiError("Unknown request.", 404)
 
 
@@ -4587,7 +4645,19 @@ class Handler(BaseHTTPRequestHandler):
                     threading.Thread(target=SERVER["httpd"].shutdown, daemon=True).start()
                     return
                 with LOCK:
-                    result = api(method, route, parts.query, self)
+                    site = CURRENT["site"]
+                    if site is not None and method != "GET" and route != "preview":
+                        site.undo = copy.deepcopy(site.cfg)
+                    try:
+                        result = api(method, route, parts.query, self)
+                    except ApiError:
+                        # Refused halfway: forget what it had already set, unless it got as far as saving.
+                        if site is not None and site.undo is not None:
+                            site.cfg = site.undo
+                        raise
+                    finally:
+                        if site is not None:
+                            site.undo = None
                 return self.send_json(result)
             return self.send_text(404, "Not found")
         except ApiError as e:
@@ -4996,8 +5066,21 @@ function toast(msg, kind) {
   toast.t = setTimeout(() => { t.className = ""; }, 3400);
 }
 
+// One save at a time. Without this, a second click or Ctrl+S held down sent a new item again before
+// the first answer came back, and each one became its own copy. What is typed while a save is on its
+// way is not part of it, so the unsaved mark comes back.
+let saveBusy = false, edits = 0;
+function oneSave(fn) {
+  return async (...args) => {
+    if (saveBusy) { toast("Still saving. Try again in a moment."); return false; }
+    saveBusy = true;
+    const seen = edits;
+    try { return await fn(...args); }
+    finally { saveBusy = false; if (edits !== seen) setDirty(true); }
+  };
+}
 function setDirty(v) { dirty = v; $("#dirty").hidden = !v; }
-function markDirty() { setDirty(true); countWords(); schedulePreview(); }
+function markDirty() { edits += 1; setDirty(true); countWords(); schedulePreview(); }
 async function guard() { return !dirty || window.confirm("You have unsaved changes. Discard them?"); }
 function slugify(s) {
   return s.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80);
@@ -5161,7 +5244,7 @@ async function pubStop() {
   catch (e) { toast(e.message, "bad"); }
 }
 
-async function saveDeploy() {
+const saveDeploy = oneSave(async () => {
   try {
     const body = readDeploy();
     body.password = $("#d-pass").value;
@@ -5171,7 +5254,7 @@ async function saveDeploy() {
     $("#d-pass").placeholder = r.has_password ? "Saved password in use. Type to change it." : "Leave blank to use an SSH key";
     toast("Publish settings saved");
   } catch (e) { toast(e.message, "bad"); }
-}
+});
 
 async function openPublish() {
   const info = await api("GET", "deploy");
@@ -5246,11 +5329,14 @@ function previewPayload() {
   return null;
 }
 
+let previewNo = 0;
 async function renderPreview() {
   const p = previewPayload();
   if (!p) return;
+  const no = ++previewNo;
   try {
     const r = await api("POST", "preview", p);
+    if (no !== previewNo) return;  // a newer one is on its way or already shown
     const f = $("#preview");
     let y = 0;
     try { y = f.contentWindow.scrollY || 0; } catch (e) { y = 0; }
@@ -5352,10 +5438,10 @@ async function openHome() {
   renderPreview();
 }
 
-async function saveHome() {
+const saveHome = oneSave(async () => {
   try { await api("PUT", "home", { markdown: $("#md").value }); setDirty(false); toast("Saved"); }
   catch (e) { toast(e.message, "bad"); }
-}
+});
 
 /* ---------- extra pages ---------- */
 async function newPage() {
@@ -5382,7 +5468,7 @@ async function openPage(slug) {
   renderPreview();
 }
 
-async function savePage() {
+const savePage = oneSave(async () => {
   try {
     const r = await api("PUT", "pages/" + enc(view.slug), { title: $("#g-title").value, new_slug: $("#g-slug").value, description: $("#g-desc").value, markdown: $("#md").value });
     view.slug = r.slug;
@@ -5391,7 +5477,7 @@ async function savePage() {
     await refresh();
     toast("Saved");
   } catch (e) { toast(e.message, "bad"); }
-}
+});
 
 async function deletePage() {
   if (!window.confirm("Delete this page? The markdown file is moved to .storygen/trash.")) return;
@@ -5509,7 +5595,7 @@ async function reorder(i, j) {
   try { await saveOrder(view.slug, list); } catch (e) { toast(e.message, "bad"); }
 }
 
-async function saveStory() {
+const saveStory = oneSave(async () => {
   const body = storyPayload();
   delete body.view;
   body.new_slug = $("#s-slug").value;
@@ -5527,7 +5613,7 @@ async function saveStory() {
     syncStoryForm();
     toast("Saved");
   } catch (e) { toast(e.message, "bad"); }
-}
+});
 
 async function moveStory(dir) {
   try { await api("POST", "stories/" + enc(view.slug) + "/move", { dir }); await refresh(); syncStoryForm(); schedulePreview(); }
@@ -5630,7 +5716,7 @@ function importFile(ev) {
   rd.readAsText(f);
 }
 
-async function saveChapter() {
+const saveChapter = oneSave(async () => {
   const body = {
     story: $("#c-story").value, orig_story: view.story || "", orig_slug: view.slug || "",
     new_slug: $("#c-slug").value, title: $("#c-title").value, date: $("#c-date").value,
@@ -5647,7 +5733,7 @@ async function saveChapter() {
     syncChapterButtons();
     toast(r.chapter.draft ? "Saved as draft" : "Saved, " + fmt(r.chapter.words) + " words");
   } catch (e) { toast(e.message, "bad"); }
-}
+});
 
 async function moveChapter(dir) {
   const s = story(view.story);
@@ -5953,10 +6039,10 @@ function jumpTo(marker) {
   ta.scrollTop = Math.max(0, (ta.value.slice(0, i).split("\n").length - 2) * lh);
 }
 
-async function saveCss() {
+const saveCss = oneSave(async () => {
   try { await api("PUT", "css", { css: $("#css").value }); setDirty(false); toast("Saved"); }
   catch (e) { toast(e.message, "bad"); }
-}
+});
 
 /* ---------- images in the editor: upload and insert at the cursor ---------- */
 let imgAt = null;
@@ -6262,10 +6348,10 @@ async function openSettings() {
   renderPreview();
 }
 
-async function saveSettings() {
+const saveSettings = oneSave(async () => {
   try { await api("PUT", "settings", readSettings()); setDirty(false); await refresh(); toast("Saved"); }
   catch (e) { toast(e.message, "bad"); }
-}
+});
 
 /* ---------- top bar ---------- */
 function themeLabel() {
@@ -6409,7 +6495,7 @@ def main():
         try:
             httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
             break
-        except OSError:
+        except (OSError, OverflowError):  # OverflowError: a port above 65535
             continue
     if httpd is None:
         sys.exit("Could not start the local server.")

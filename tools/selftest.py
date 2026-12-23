@@ -29,6 +29,7 @@ import time
 import unittest
 import xml.etree.ElementTree as ET
 import zlib
+from html.parser import HTMLParser
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
@@ -92,8 +93,16 @@ class Running:
         except HTTPError as e:
             raise AssertionError("%s %s -> %d %s" % (method, route, e.code, e.read()[:300]))
 
-    def raw(self, method, path, headers=None):
-        req = Request(self.base + path, method=method, headers=headers or {})
+    def refused(self, method, route, body=None):
+        """Send a request the tool has to turn down with a 400, and return its message."""
+        status, _, answer = self.raw(method, "/api/" + route, {"X-Token": self.token, "Content-Type": "application/json"},
+                                     json.dumps(body).encode("utf-8"))
+        if status != 400:
+            raise AssertionError("%s %s should be refused, got %d %s" % (method, route, status, answer[:300]))
+        return json.loads(answer.decode("utf-8"))["error"]
+
+    def raw(self, method, path, headers=None, data=None):
+        req = Request(self.base + path, data=data, method=method, headers=headers or {})
         try:
             with urlopen(req, timeout=30) as r:
                 return r.status, dict(r.headers), r.read()
@@ -116,6 +125,19 @@ class Scratch(unittest.TestCase):
     def setUp(self):
         self.scratch = Path(tempfile.mkdtemp(prefix="selftest-"))
         self.addCleanup(shutil.rmtree, self.scratch, True)
+
+    def site(self, tool, name="site", modules=("blog", "wiki", "library")):
+        """A new site made by calling the tool's own code, without its server."""
+        mod = load(tool)
+        root = self.scratch / name
+        root.mkdir()
+        if tool == "siteforge.py":
+            site = mod.Site(root)
+            site.create({"title": "Test", "home": "page", "modules": list(modules)})
+        else:
+            site = getattr(mod, {"sitegen.py": "Site", "wikigen.py": "Wiki", "storygen.py": "Library"}[tool])(root)
+            site.load()
+        return mod, site
 
 
 class ServerTests(Scratch):
@@ -215,6 +237,155 @@ class FeedTests(Scratch):
             self.assertEqual(root.find("channel/item/title").text, "Hello & <welcome>")
 
 
+    def test_control_characters_leave_the_feed_readable(self):
+        for tool, name in (("siteforge.py", "rss.xml"), ("sitegen.py", "rss.xml")):
+            if tool not in TOOLS:
+                continue
+            with self.subTest(tool=tool):
+                _, site = self.site(tool, name=tool[:-3])
+                site.save_settings({"url": "https://example.com", "feeds": True, "rss": True})
+                site.save_post({"title": "Pasted \x08 text", "markdown": "from a terminal \x1b[0m", "publish": True})
+                item = ET.parse(str(site.root / name)).getroot().find("channel/item")
+                self.assertEqual(item.find("title").text, "Pasted  text")
+
+    def test_feed_has_no_raw_wiki_links_or_second_title(self):
+        if "siteforge.py" not in TOOLS:
+            self.skipTest("no siteforge.py")
+        _, site = self.site("siteforge.py")
+        site.save_settings({"url": "https://example.com", "feeds": True})
+        sec = site.add_section("Linux")["slug"]
+        site.save_article({"section": sec, "title": "Portainer", "markdown": "Text."})
+        site.save_post({"title": "My post", "markdown": "# My post\n\nSee [[Portainer]].", "publish": True})
+        body = ET.parse(str(site.root / "rss.xml")).getroot().find(
+            "channel/item/{http://purl.org/rss/1.0/modules/content/}encoded").text
+        self.assertIn('href="https://example.com/wiki/linux/portainer.html"', body)
+        self.assertNotIn("<h1", body)
+        self.assertNotIn("[[", (site.root / "blog" / "index.html").read_text(encoding="utf-8"))
+
+
+class MarkdownTests(unittest.TestCase):
+    MARKDOWN_TOOLS = [t for t in ("siteforge.py", "sitegen.py", "wikigen.py", "storygen.py") if t in TOOLS]
+
+    def test_code_spans_cannot_add_attributes(self):
+        """A code span or escape inside an address, title or tag never closes the attribute it sits in."""
+        found = []
+
+        class Finder(HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                found.extend((tag, k) for k, v in attrs if k.startswith("on") or (v or "").startswith("javascript:"))
+
+        for tool in self.MARKDOWN_TOOLS:
+            for text in ('[x](http://a`"onclick="alert(1)`)', '![x](a.png "t`"onerror="alert(1)`")',
+                         '<a href="`"onclick="alert(1)`">x</a>', '<http://a`"onclick="alert(1)`>',
+                         "[x](java`script`:alert(1))", '![`"onerror="alert(1)`](a.png)'):
+                with self.subTest(tool=tool, text=text):
+                    found.clear()
+                    html = load(tool).Markdown("").render(text)
+                    Finder().feed(html)
+                    self.assertEqual(found, [], html)
+                    self.assertNotIn("\x00", html)
+
+    def test_links_lists_and_ids(self):
+        for tool in self.MARKDOWN_TOOLS:
+            with self.subTest(tool=tool):
+                def render(text):
+                    return load(tool).Markdown("").render(text)
+
+                self.assertIn('href="https://en.wikipedia.org/wiki/Foo_(bar)">w</a>',
+                              render("[w](https://en.wikipedia.org/wiki/Foo_(bar))"))
+                self.assertIn('(<a href="a.html">w</a>)', render("([w](a.html))"))
+                self.assertIn("</ul>\n<hr>", render("- one\n- two\n\n* * *\n\nnext"))
+                ids = re.findall(r'id="([^"]+)"', render("# Foo\n# Foo\n# Foo 1"))
+                self.assertEqual(len(set(ids)), 3, ids)
+
+    def test_wiki_link_to_a_title_with_a_hash(self):
+        titles = {"c# notes": "c-notes.html", "docker": "docker.html"}
+        for tool in ("siteforge.py", "wikigen.py"):
+            if tool not in TOOLS:
+                continue
+            with self.subTest(tool=tool):
+                md = load(tool).Markdown("", lambda t: titles.get(t.strip().lower()))
+                self.assertIn('href="c-notes.html">C# notes<', md.render("[[C# notes]]"))
+                self.assertIn('href="docker.html#install">Docker<', md.render("[[Docker#Install]]"))
+                self.assertIn("missing-link", md.render("[[F# notes]]"))
+
+
+class SaveTests(Scratch):
+    """A refused save changes nothing: not the settings, and above all not the text on disk."""
+
+    def test_refused_post_keeps_its_text(self):
+        for tool, key, meta in (("siteforge.py", "orig_slug", ".siteforge"), ("sitegen.py", "slug", ".sitegen")):
+            if tool not in TOOLS:
+                continue
+            with self.subTest(tool=tool):
+                app = Running(tool, self.scratch)
+                self.addCleanup(app.close)
+                site = self.scratch / tool[:-3]
+                app.api("POST", "open", {"path": str(site), "confirm": True,
+                                         "setup": {"title": "Test", "home": "page", "modules": ["blog"]}})
+                slug = app.api("POST", "posts", {"title": "Old name", "markdown": "precious"})["slug"]
+                body = {key: slug, "title": "New", "new_slug": "new", "markdown": "precious", "canonical": "nope"}
+                self.assertIn("canonical", app.refused("POST", "posts", body))
+                self.assertIn("canonical", app.refused("POST", "posts", {"title": "Ghost", "canonical": "nope"}))
+                kept = [f.name for f in (site / meta).rglob("*.md") if "precious" in f.read_text(encoding="utf-8")]
+                self.assertEqual(kept, ["old-name.md"])
+                app.api("PUT", "settings", {"tagline": "saves the settings again"})
+                posts = json.loads((site / meta / "config.json").read_text(encoding="utf-8"))["posts"]
+                self.assertEqual([(p["slug"], p["title"]) for p in posts], [("old-name", "Old name")])
+                app.close()
+
+    def test_refused_structure_change_is_forgotten(self):
+        if "siteforge.py" not in TOOLS:
+            self.skipTest("no siteforge.py")
+        app = Running("siteforge.py", self.scratch)
+        self.addCleanup(app.close)
+        app.api("POST", "open", {"path": str(self.scratch / "site"), "confirm": True,
+                                 "setup": {"title": "Test", "home": "page", "modules": ["blog"]}})
+        app.refused("PUT", "structure", {"home": "nowhere", "modules": {"blog": {"enabled": True, "label": "Changed"}}})
+        state = app.api("GET", "state")
+        self.assertEqual(state["modules"]["blog"]["label"], "Blog")
+
+    def test_spelling_of_a_tag_can_be_corrected(self):
+        if "siteforge.py" in TOOLS:
+            _, site = self.site("siteforge.py")
+            slug = site.save_post({"title": "P", "tags": "linux"})["slug"]
+            self.assertEqual(site.save_post({"orig_slug": slug, "title": "P", "tags": "Linux"})["post"]["tags"], ["Linux"])
+        if "storygen.py" in TOOLS:
+            mod = load("storygen.py")
+            self.assertEqual(mod.clean_genres("SCI-FI, Horror", {"Sci-Fi", "sci fi"})[1:], ["Horror"])
+
+    def test_wrong_import_path_makes_no_site(self):
+        if "siteforge.py" not in TOOLS:
+            self.skipTest("no siteforge.py")
+        mod = load("siteforge.py")
+        with self.assertRaises(mod.ApiError):
+            mod.open_site(str(self.scratch / "new"), True, {"title": "T", "home": "page", "import": str(self.scratch / "no")})
+        self.assertFalse((self.scratch / "new").exists())
+
+    def test_second_save_waits_for_the_first(self):
+        """A double click, or Ctrl+S held down, runs one save; typing during it stays unsaved."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        for tool in TOOLS:
+            with self.subTest(tool=tool):
+                src = (REPO / tool).read_text(encoding="utf-8")
+                start = src.index("let saveBusy = false, edits = 0;")
+                code = src[start:src.index("\n}\n", start) + 3] + """
+let runs = 0, dirty = false, toasts = 0;
+function setDirty(v) { dirty = v; }
+function toast() { toasts += 1; }
+const save = oneSave(async () => { runs += 1; await new Promise((r) => setTimeout(r, 20)); setDirty(false); return true; });
+(async () => {
+  const first = save(); save(); save(); edits += 1;
+  console.log(await first, runs, toasts, dirty);
+  await save(); console.log(runs, dirty);
+})();
+"""
+                r = subprocess.run([node, "-e", code], capture_output=True, text=True)
+                self.assertEqual(r.stdout.split("\n")[:2], ["true 1 2 true", "2 false"], r.stderr)
+
+
 class PublishTests(Scratch):
     """Hard-link staging and changed-files-only uploads (fixes 3, 4 and 6)."""
 
@@ -251,10 +422,13 @@ class PublishTests(Scratch):
                     self.assertEqual(mod.local_files(site.root)[0], files)  # staging is never published
                 finally:
                     shutil.rmtree(staged)
-                stale = site.meta / "staging" / "publish-old"
+                stale, busy = site.meta / "staging" / "publish-old", site.meta / "staging" / "publish-now"
                 stale.mkdir()
+                busy.mkdir()
+                os.utime(stale, (time.time() - 2 * 86400,) * 2)
                 staged, _ = mod.stage(site, files)
                 self.assertFalse(stale.exists())
+                self.assertTrue(busy.exists())  # may belong to a --publish running next to the editor
                 shutil.rmtree(self.scratch / "site")
 
     def test_only_changed_files_are_sent(self):
@@ -286,6 +460,97 @@ class PublishTests(Scratch):
                 self.assertEqual(mod.remote_dir_test("~"), 'test -d "$HOME"')
                 self.assertEqual(mod.remote_dir_test("/var/www/my site"), "test -d '/var/www/my site'")
 
+    def test_log_keeps_going_past_its_limit(self):
+        """The log drops old lines, and a reader that asks for what is new still gets it."""
+        for tool in TOOLS:
+            with self.subTest(tool=tool):
+                mod = load(tool)
+                mod.JOB.update(lines=[], base=0)
+                seen, got = 0, []
+                for i in range(2000):
+                    mod.job_say(str(i))
+                    if i % 50 == 49:
+                        r = mod.job_status(seen)
+                        got += r["lines"]
+                        seen = r["total"]
+                self.assertEqual(got, [str(i) for i in range(2000)])
+                self.assertEqual(len(mod.JOB["lines"]), 800)
+                mod.JOB.update(lines=[], base=0)
+
+    def test_folder_test_accepts_missing_parents(self):
+        for tool in TOOLS:
+            with self.subTest(tool=tool):
+                mod = load(tool)
+                mod.test_deploy(None, {"method": "folder", "path": str(self.scratch / "a" / "b" / "c")}, "")
+
+    def test_unchanged_build_changes_no_file(self):
+        """Publishing sends files whose time changed, so a build may only touch what is different."""
+        for tool in ("siteforge.py", "sitegen.py", "wikigen.py", "storygen.py"):
+            if tool not in TOOLS:
+                continue
+            with self.subTest(tool=tool):
+                _, site = self.site(tool, name=tool[:-3])
+                site.save_settings({"url": "https://example.com", "rss": True, "feeds": True, "sitemap": True})
+                if hasattr(site, "save_post"):
+                    site.save_post({"title": "Post", "markdown": "x", "tags": "a", "publish": True})
+
+                def times():
+                    return {str(f): f.stat().st_mtime_ns for f in site.root.rglob("*")
+                            if f.is_file() and not str(f.relative_to(site.root)).startswith(".")}
+
+                before = times()
+                time.sleep(1.1)  # long enough for a clock in the output to show
+                site.build()
+                self.assertEqual(times(), before)
+
+    def test_sitegen_leaves_a_hand_written_sitemap(self):
+        if "sitegen.py" not in TOOLS:
+            self.skipTest("no sitegen.py")
+        _, site = self.site("sitegen.py")
+        (site.root / "sitemap.xml").write_text("<mine/>", encoding="utf-8")
+        site.save_settings({"url": "https://example.com", "sitemap": True})
+        self.assertEqual((site.root / "sitemap.xml").read_text(encoding="utf-8"), "<mine/>")
+
+    @unittest.skipUnless(shutil.which("git"), "git is not installed")
+    def test_git_sources_and_excluded_folders_follow_the_settings(self):
+        for tool in TOOLS:
+            with self.subTest(tool=tool):
+                mod = load(tool)
+                base = self.scratch / tool[:-3]
+                root, bare = base / "site", base / "bare"
+                meta = root / mod.META_DIR
+                (root / "audio").mkdir(parents=True)
+                meta.mkdir()
+                (root / "index.html").write_text("home", encoding="utf-8")
+                (root / "audio" / "a.mp3").write_bytes(b"audio")
+                (root / ".gitignore").write_text("*.bak\n", encoding="utf-8")
+                (meta / "draft.md").write_text("private", encoding="utf-8")
+                (meta / "secret.json").write_text("{}", encoding="utf-8")
+                subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+
+                class FakeSite:
+                    cfg = {"site": {"author": "Test"}}
+
+                site = FakeSite()
+                site.root, site.meta = root, meta
+                dep = {"method": "git", "remote": str(bare), "branch": "main", "key": "", "include_sources": False}
+
+                def pushed(exclude=(), **kw):
+                    mod.deploy_git(site, dict(dep, **kw), "", False, exclude)
+                    r = subprocess.run(["git", "ls-tree", "-r", "--name-only", "main"], cwd=str(bare),
+                                       capture_output=True, text=True, check=True)
+                    return sorted(r.stdout.split())
+
+                draft = mod.META_DIR + "/draft.md"
+                plain = sorted([".gitignore", "audio/a.mp3", "index.html"])
+                self.assertEqual(pushed(), plain)
+                self.assertEqual(pushed(include_sources=True), sorted(plain + [draft]))
+                self.assertEqual(pushed(), plain)
+                self.assertEqual(pushed(exclude=("audio/",)), [".gitignore", "index.html"])
+                self.assertEqual(pushed(), plain)
+                self.assertTrue((meta / "draft.md").is_file() and (meta / "secret.json").is_file())
+                self.assertEqual((root / ".gitignore").read_text(encoding="utf-8").split("\n")[0], "*.bak")
+
 
 class RescanTests(Scratch):
     def test_md_files_skips_symlinks(self):
@@ -299,6 +564,21 @@ class RescanTests(Scratch):
         (self.scratch / "linked").symlink_to(real, target_is_directory=True)
         self.assertEqual([f.name for f in mod.md_files(real)], ["a.md"])
         self.assertEqual(mod.md_files(self.scratch / "linked"), [])
+
+    def test_files_from_other_editors_open(self):
+        """A byte order mark does not hide the title, and a Windows-1252 file does not stop the site."""
+        for tool, folder in (("wikigen.py", "sections/help"), ("storygen.py", "stories/the-lighthouse")):
+            if tool not in TOOLS:
+                continue
+            with self.subTest(tool=tool):
+                mod, site = self.site(tool, name=tool[:-3])
+                (site.meta / folder / "one.md").write_bytes(b"\xef\xbb\xbf# Marked\n\ntext")
+                (site.meta / folder / "two.md").write_bytes("# Caf\u00e9\n\ntext".encode("cp1252"))
+                again = type(site)(site.root)
+                again.load()
+                group = again.cfg["sections"] if tool == "wikigen.py" else again.cfg["stories"]
+                titles = {x["title"] for g in group for x in g.get("articles", g.get("chapters", []))}
+                self.assertLessEqual({"Marked", "Caf\u00e9"}, titles)
 
 
 class ImportTests(Scratch):
@@ -331,6 +611,37 @@ class ImportTests(Scratch):
         finally:
             mod.IMPORT_RENAMES.clear()
         self.assertEqual(text, "![a](assets/photo-2.jpg) ![b](assets/photo.jpg.bak) ![c](assets/same.jpg)")
+
+    def test_renamed_asset_reaches_articles_and_chapters(self):
+        if not {"siteforge.py", "wikigen.py", "storygen.py"} <= set(TOOLS):
+            self.skipTest("needs siteforge.py, wikigen.py and storygen.py")
+        _, wiki = self.site("wikigen.py", name="wiki")
+        wiki.save_article({"section": "help", "title": "Pic", "markdown": "![x](assets/p.png)"})
+        _, lib = self.site("storygen.py", name="lib")
+        lib.save_chapter({"story": lib.add_story("Tale")["slug"], "title": "Pic", "markdown": "![x](assets/p.png)"})
+        for old in (wiki, lib):
+            (old.root / "assets" / "p.png").write_bytes(b"theirs")
+            _, new = self.site("siteforge.py", name="from-" + old.root.name, modules=())
+            (new.root / "assets" / "p.png").write_bytes(b"mine")
+            new.import_site({"path": str(old.root)})
+            texts = [f.read_text(encoding="utf-8") for f in new.meta.rglob("pic.md")]
+            self.assertEqual(texts, ["![x](assets/p-2.png)"])
+
+    def test_import_stays_inside_the_source_folder(self):
+        if "siteforge.py" not in TOOLS:
+            self.skipTest("no siteforge.py")
+        outside = self.scratch / "outside"
+        outside.mkdir()
+        (outside / "private.md").write_text("not yours", encoding="utf-8")
+        src = self.scratch / "src"
+        for n, slug in enumerate((str(outside), "../../../outside")):
+            shutil.rmtree(src, ignore_errors=True)
+            (src / ".wikigen" / "sections").mkdir(parents=True)
+            (src / ".wikigen" / "config.json").write_text(json.dumps(
+                {"site": {}, "sections": [{"slug": slug, "title": "X", "articles": []}]}), encoding="utf-8")
+            _, new = self.site("siteforge.py", name="new%d" % n, modules=())
+            new.import_site({"path": str(src)})
+            self.assertEqual([f for f in new.root.rglob("*.md") if "not yours" in f.read_text(encoding="utf-8")], [])
 
 
 # ----------------------------------------------------------------------------
@@ -726,12 +1037,31 @@ class PodcastPublishTests(PodcastCase):
         out = www / "out"
         site.cfg["deploy"] = mod.validate_deploy(mod.clean_deploy({"method": "folder", "path": str(out)}, None))
         site.save_cfg()
+        part = site.incoming_dir() / "arriving.part"  # an upload the open editor is still receiving
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(b"half")
         env = dict(os.environ, XDG_CONFIG_HOME=str(self.scratch / "config"), HOME=str(self.scratch / "home"))
         r = subprocess.run([sys.executable, str(REPO / "siteforge.py"), str(site.root), "--publish"],
                            capture_output=True, text=True, env=env, timeout=120)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue((out / "podcast" / "feed.xml").is_file())
         self.assertIn("Done.", r.stdout)
+        self.assertTrue(part.is_file())
+
+    def test_failed_ping_is_sent_again(self):
+        mod, site = self.show()
+        real = mod.urllib.request.urlopen
+
+        def offline(*args, **kw):
+            raise mod.urllib.error.URLError("offline")
+
+        mod.urllib.request.urlopen = offline
+        try:
+            r = site.pod_ping("https://example.com/feed.xml", "hash")
+            self.assertFalse(site.pod_websub("https://example.com/feed.xml"))
+        finally:
+            mod.urllib.request.urlopen = real
+        self.assertEqual((r["ok"], r["hash"]), (False, ""))
 
 
 class PodcastMediaTests(PodcastCase):
@@ -788,6 +1118,94 @@ class PodcastMediaTests(PodcastCase):
         self.assertIn("Install", str(cm.exception))
         self.assertEqual(site.find_episode(slug2)["media"]["state"], "failed")
 
+    @unittest.skipUnless(HAS_FFMPEG, "ffmpeg is not installed")
+    def test_silent_recording_is_encoded(self):
+        _, site = self.show()
+        wav = self.scratch / "silence.wav"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-t", "3", "-y", str(wav)],
+                       check=True)
+        e = self.upload(site, site.save_episode({"title": "Silence"})["slug"], wav)
+        self.assertEqual((e["media"]["state"], e["audio"]["lufs"], e["duration"]), ("ready", None, 3))
+
+    def plain_mp3(self, site, slug, data):
+        """Queue an upload by hand, with the settings that keep the file as it is. Returns its job."""
+        inc = site.incoming_dir()
+        inc.mkdir(parents=True, exist_ok=True)
+        orig = inc / ("%s.orig.mp3" % len(data))
+        orig.write_bytes(data)
+        mod, jobs = load("siteforge.py"), []
+        real = mod.media_queue
+        mod.media_queue = lambda what, run, episode="": jobs.append(run)
+        try:
+            site.queue_audio(slug, orig, "take.mp3")
+        finally:
+            mod.media_queue = real
+        return jobs[0]
+
+    def test_newer_upload_wins(self):
+        """Replacing the audio while the first file is being processed keeps the second one."""
+        if "siteforge.py" not in TOOLS:
+            self.skipTest("no siteforge.py")
+        mod, site = self.show()
+        site.save_show({"normalize": False, "tags": False})
+        slug = site.save_episode({"title": "Two takes"})["slug"]
+        first = self.plain_mp3(site, slug, FAKE_MP3)
+        second, real = [], mod.sha256_file
+
+        def slow(path):
+            if not second:
+                second.append(self.plain_mp3(site, slug, FAKE_MP3 + b"second take"))
+            return real(path)
+
+        mod.sha256_file = slow
+        try:
+            with NoPath():
+                first()
+                self.assertEqual(site.find_episode(slug)["media"]["state"], "queued")
+                second[0]()
+                second[0]()  # Retry pressed twice: the second job finds nothing left to do
+        finally:
+            mod.sha256_file = real
+        e = site.find_episode(slug)
+        self.assertEqual(e["media"]["state"], "ready", e["media"])
+        self.assertEqual((site.audio_dir() / e["audio"]["file"]).read_bytes(), FAKE_MP3 + b"second take")
+
+    def test_audio_folder_on_another_disk(self):
+        """The rename between two disks fails, so the file is copied. A copy that fails is reported."""
+        if "siteforge.py" not in TOOLS:
+            self.skipTest("no siteforge.py")
+        mod, site = self.show()
+        site.save_show({"normalize": False, "tags": False})
+        slug = site.save_episode({"title": "Mounted"})["slug"]
+        real, copy2 = os.replace, shutil.copy2
+
+        def replace(a, b):
+            if Path(a).parent != Path(b).parent:
+                raise OSError(18, "Invalid cross-device link")
+            return real(a, b)
+
+        def full(*args, **kw):
+            raise OSError(28, "No space left on device")
+
+        os.replace = replace
+        try:
+            with NoPath():
+                job = self.plain_mp3(site, slug, FAKE_MP3)
+                shutil.copy2 = full
+                with self.assertRaises(OSError):
+                    job()
+                e = site.find_episode(slug)
+                self.assertEqual(e["media"]["state"], "failed")
+                self.assertIn("No space left", e["media"]["message"])
+                shutil.copy2 = copy2
+                job()
+        finally:
+            os.replace, shutil.copy2 = real, copy2
+        e = site.find_episode(slug)
+        self.assertEqual(e["media"]["state"], "ready", e["media"])
+        self.assertEqual([f.name for f in site.audio_dir().iterdir()], [e["audio"]["file"]])
+        self.assertEqual((site.audio_dir() / e["audio"]["file"]).read_bytes(), FAKE_MP3)
+
     def test_artwork_checks(self):
         mod, site = self.show()
         cases = {"good.png": (1400, 1400, False, []), "small.png": (1000, 1000, False, ["fail"]),
@@ -820,6 +1238,12 @@ class PodcastMediaTests(PodcastCase):
         self.assertEqual(mod.parse_transcript("1\n00:00:00,000 --> 00:00:01,000\nHi there\n", ".srt"), [("", "Hi there")])
         with self.assertRaises(mod.ApiError):
             site.upload_transcript(slug, "bad.vtt", b"not a transcript")
+        # A new episode that takes over a renamed one's address does not take its transcript's file name.
+        a = site.save_episode({"title": "Same"})["slug"]
+        first = site.upload_transcript(a, "a.vtt", vtt.encode("utf-8"))["episode"]["transcript"]["file"]
+        site.save_episode({"orig_slug": a, "new_slug": "moved", "title": "Moved"})
+        b = site.save_episode({"title": "Same"})["slug"]
+        self.assertNotEqual(site.upload_transcript(b, "b.vtt", vtt.encode("utf-8"))["episode"]["transcript"]["file"], first)
 
 
 class PodcastImportTests(PodcastCase):

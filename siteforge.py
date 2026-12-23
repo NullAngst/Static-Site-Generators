@@ -163,11 +163,25 @@ def md_files(folder):
     return [f for f in folder.glob("*.md") if not f.is_symlink() and f.is_file()]
 
 
+def xml_ok(text):
+    """Drop the control characters XML cannot hold in any form. One of them, pasted into a post from a
+    terminal or a PDF, would make the whole feed unreadable."""
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", "", text)
+
+
 def read_text(path):
+    """A text file, or "" when there is none. Files written outside the editor can start with a byte
+    order mark, or come from an older Windows editor and not be UTF-8 at all. Those are read as
+    Windows-1252, since one such file must not stop the whole site from opening."""
     try:
-        return path.read_text(encoding="utf-8")
+        data = path.read_bytes()
     except FileNotFoundError:
         return ""
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = data.decode("cp1252", "replace")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def clean_date(s):
@@ -235,6 +249,8 @@ INLINE_TAGS = set(
 
 LIST_RE = re.compile(r"^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$")
 HR_RE = re.compile(r"^\s{0,3}([-*_])(?:\s*\1){2,}\s*$")
+# (address "title") after a link's text. The address may hold a pair of brackets, as in Foo_(bar).
+LINK_TARGET = r'\(\s*<?((?:\([^()\s>]*\)|[^)\s>])+)>?(?:\s+"([^"]*)")?\s*\)'
 HEAD_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$")
 FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})\s*([\w+#.-]*).*$")
 QUOTE_RE = re.compile(r"^\s{0,3}>\s?(.*)$")
@@ -383,9 +399,12 @@ class Markdown:
     # ---- blocks
     def unique_id(self, text):
         base = slugify(re.sub(r"<[^>]+>", "", text)) or "section"
-        n = self.ids.get(base, 0)
-        self.ids[base] = n + 1
-        return base if n == 0 else "%s-%d" % (base, n)
+        hid, n = base, 0
+        while hid in self.ids:
+            n += 1
+            hid = "%s-%d" % (base, n)
+        self.ids[hid] = True
+        return hid
 
     def starts_block(self, line, para=False):
         if FENCE_RE.match(line) or HEAD_RE.match(line) or HR_RE.match(line) or QUOTE_RE.match(line):
@@ -502,8 +521,10 @@ class Markdown:
         items = []
         loose = False
 
-        def is_sibling(mm):
-            return bool(mm) and len(mm.group(1)) == base and mm.group(2)[0].isdigit() == ordered
+        def is_sibling(line, mm):
+            # A rule such as * * * looks like one more bullet, but it ends the list.
+            return (bool(mm) and not HR_RE.match(line) and len(mm.group(1)) == base
+                    and mm.group(2)[0].isdigit() == ordered)
 
         while i < n:
             line = lines[i]
@@ -515,7 +536,7 @@ class Markdown:
                     break
                 nxt = lines[j]
                 ind = len(nxt) - len(nxt.lstrip())
-                if is_sibling(LIST_RE.match(nxt)):
+                if is_sibling(nxt, LIST_RE.match(nxt)):
                     loose = True
                     i = j
                     continue
@@ -526,7 +547,7 @@ class Markdown:
                 break
             m = LIST_RE.match(line)
             ind = len(line) - len(line.lstrip())
-            if is_sibling(m):
+            if is_sibling(line, m):
                 items.append({"first": m.group(3), "width": base + len(m.group(2)) + 1, "lines": []})
                 i += 1
                 continue
@@ -610,6 +631,14 @@ class Markdown:
             stash.append(s)
             return "\x00%d\x00" % (len(stash) - 1)
 
+        def plain(s):
+            """Text on its way into an attribute, with stashed code spans and escapes put back as bare
+            characters. Left in, they would be restored after the attribute was escaped, and a quote
+            inside one could close it and add attributes the sanitizer never saw."""
+            while "\x00" in s:
+                s = re.sub(r"\x00(\d+)\x00", lambda m: _unescape(re.sub(r"<[^>]+>", "", stash[int(m.group(1))])), s)
+            return s
+
         # code spans
         text = re.sub(r"(`+)(.+?)\1", lambda m: keep("<code>%s</code>" % esc(m.group(2).strip())), text, flags=re.S)
         # backslash escapes
@@ -619,10 +648,14 @@ class Markdown:
         if self.resolver is not None:
             def wiki(m):
                 target, _, label = m.group(1).partition("|")
-                target = target.strip()
+                target = plain(target).strip()
                 page, _, frag = target.partition("#")
-                label = label.strip() or page.strip().split("/")[-1].strip() or target
                 url = self.resolver(page) if page.strip() else ""
+                if url is None and "#" in target:
+                    url = self.resolver(target)  # the # can be part of the title, as in C# notes
+                    if url is not None:
+                        page, frag = target, ""
+                label = label.strip() or page.strip().split("/")[-1].strip() or target
                 if url is None:
                     self.missing.append(page.strip())
                     return keep('<span class="missing-link" title="No article called %s yet">%s</span>'
@@ -634,33 +667,33 @@ class Markdown:
         # autolinks
         text = re.sub(
             r"<((?:https?://|mailto:)[^\s<>]+)>",
-            lambda m: keep('<a href="%s">%s</a>' % (attr(m.group(1)), esc(m.group(1)))),
+            lambda m: keep('<a href="%s">%s</a>' % (attr(plain(m.group(1))), esc(plain(m.group(1))))),
             text,
         )
 
         # inline html (whitelisted tags only)
         def tag(m):
             if m.group(1).lower() in INLINE_TAGS:
-                return keep(self.raw(m.group(0)))
+                return keep(self.raw(plain(m.group(0))))
             return m.group(0)
 
         text = re.sub(r"</?([a-zA-Z][\w-]*)(?:\s[^<>]*)?/?>", tag, text)
 
         # images
         def img(m):
-            alt = re.sub(r"\x00\d+\x00", "", m.group(1))
-            title = ' title="%s"' % attr(m.group(3)) if m.group(3) else ""
-            return keep('<img src="%s" alt="%s"%s loading="lazy">' % (attr(fix_url(m.group(2), self.prefix)), attr(alt), title))
+            title = ' title="%s"' % attr(plain(m.group(3))) if m.group(3) else ""
+            return keep('<img src="%s" alt="%s"%s loading="lazy">'
+                        % (attr(fix_url(plain(m.group(2)), self.prefix)), attr(plain(m.group(1))), title))
 
-        text = re.sub(r'!\[([^\]]*)\]\(\s*<?([^)\s>]+)>?(?:\s+"([^"]*)")?\s*\)', img, text)
+        text = re.sub(r'!\[([^\]]*)\]' + LINK_TARGET, img, text)
 
         # links
         def link(m):
-            title = ' title="%s"' % attr(m.group(3)) if m.group(3) else ""
+            title = ' title="%s"' % attr(plain(m.group(3))) if m.group(3) else ""
             inner = self._inline(m.group(1), stash)
-            return keep('<a href="%s"%s>%s</a>' % (attr(fix_url(m.group(2), self.prefix)), title, inner))
+            return keep('<a href="%s"%s>%s</a>' % (attr(fix_url(plain(m.group(2)), self.prefix)), title, inner))
 
-        text = re.sub(r'\[([^\]]+)\]\(\s*<?([^)\s>]+)>?(?:\s+"([^"]*)")?\s*\)', link, text)
+        text = re.sub(r'\[([^\]]+)\]' + LINK_TARGET, link, text)
 
         text = esc_text(text)
         text = re.sub(r"\*\*\*(?=\S)(.+?)(?<=\S)\*\*\*", r"<strong><em>\1</em></strong>", text, flags=re.S)
@@ -2797,7 +2830,9 @@ class SiteBase:
         return self.root / "style.css"
 
     # ---- load and save
-    def load(self):
+    def load(self, tidy=True):
+        """tidy drops half-finished audio uploads. --publish leaves them, since an open editor may be
+        receiving one."""
         f = self.meta / "config.json"
         try:
             self.cfg = json.loads(f.read_text(encoding="utf-8"))
@@ -2807,7 +2842,8 @@ class SiteBase:
         if not self.css_path().exists():
             write_text(self.css_path(), default_css())
         self.normalize()
-        self.clear_incoming()
+        if tidy:
+            self.clear_incoming()
         self.rescan()
         self.save_cfg()
         self.build()
@@ -2841,7 +2877,10 @@ class SiteBase:
         self.save_cfg()
         self.build()
 
+    undo = None  # the settings as they were before the request being handled, until something is saved
+
     def save_cfg(self):
+        self.undo = None
         write_text(self.meta / "config.json", json.dumps(self.cfg, indent=2, ensure_ascii=False) + "\n")
 
     def normalize(self):
@@ -3558,14 +3597,17 @@ class SiteBase:
         # Feed readers resolve relative links against the item's page or the feed, never the
         # site root, so bodies are rendered with absolute links.
         base = c["site"]["url"].rstrip("/") + "/"
+        links = self.wiki_resolver(c)
         if blog and self.enabled("blog", c):
             for p in self.published_posts(c):
                 items.append((p["date"], p["title"], self.post_rel(p["slug"], c),
-                              Markdown(base).render(read_text(self.post_md(p["slug"]))), p.get("tags", [])))
+                              Markdown(base, links).render(strip_title_h1(read_text(self.post_md(p["slug"])), p["title"])),
+                              p.get("tags", [])))
         if library and self.enabled("library", c):
             for s, ch in self.lib_recent(c, 50):
                 items.append((ch["date"], "%s: %s" % (s["title"], ch["title"]), self.chapter_rel(s, ch, c),
-                              Markdown(base).render(read_text(self.chapter_md(s["slug"], ch["slug"]))), [s["title"]]))
+                              Markdown(base, links).render(strip_title_h1(read_text(self.chapter_md(s["slug"], ch["slug"])),
+                                                                          ch["title"])), [s["title"]]))
         items.sort(key=lambda x: x[0], reverse=True)
         return items[:50]
 
@@ -3584,7 +3626,7 @@ class SiteBase:
                    "".join("<category>%s</category>\n" % _escape(x, quote=False) for x in cats),
                    _escape(auto_summary(body), quote=False), body.replace("]]>", "]]]]><![CDATA[>"))
             )
-        return (
+        return xml_ok(
             '<?xml version="1.0" encoding="UTF-8"?>\n'
             '<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" '
             'xmlns:atom="http://www.w3.org/2005/Atom">\n<channel>\n'
@@ -3599,7 +3641,8 @@ class SiteBase:
 
     # ---- sitemap and robots
     def sitemap_rows(self, c):
-        rows = [("index.html", "")]
+        hidden = c["home"] == "page" and self.find_page("index", c).get("noindex")
+        rows = [] if hidden else [("index.html", "")]
         rows += [(page_rel(p["slug"]), "") for p in c["pages"] if p["slug"] != "index" and not p.get("noindex")]
         if self.enabled("blog", c):
             rows += self.blog_sitemap(c)
@@ -3805,7 +3848,8 @@ class BlogMixin:
         style = lay.get("feed", "list")
         items = []
         for n, p in enumerate(posts):
-            summary = p.get("summary", "").strip() or auto_summary(Markdown("").render(read_text(self.post_md(p["slug"]))))
+            summary = (p.get("summary", "").strip()
+                       or auto_summary(Markdown("", self.wiki_resolver(c)).render(read_text(self.post_md(p["slug"])))))
             href = prefix + attr(self.post_rel(p["slug"], c))
             when = nice_date(p["date"])
             if style == "archive":
@@ -3929,11 +3973,12 @@ class BlogMixin:
         title = str(d.get("title") or "").strip()[:160]
         if not title:
             raise ApiError("Give the post a title.")
-        known = {t for p in self.cfg["posts"] for t in p.get("tags", [])}
         orig = str(d.get("orig_slug") or "")
         post = self.find_post(orig) if orig else None
         if orig and not post:
             raise ApiError("That post does not exist.", 404)
+        seo = seo_fields(d, {})  # can refuse the save, so it comes before anything changes
+        known = {t for p in self.cfg["posts"] if p is not post for t in p.get("tags", [])}
         wanted = slugify(str(d.get("new_slug") or "")) or slugify(title) or "post"
         taken = {p["slug"] for p in self.cfg["posts"] if p is not post} | {"index"}
         slug, n = wanted, 2
@@ -3941,20 +3986,20 @@ class BlogMixin:
             slug = "%s-%d" % (wanted, n)
             n += 1
         md = str(d.get("markdown") or "")
+        old = None
         if post is None:
             post = {"slug": slug, "status": "draft"}
             self.cfg["posts"].append(post)
         elif post["slug"] != slug:
             old = self.post_md(post["slug"])
-            if old.exists():
-                old.unlink()
             post["slug"] = slug
         post.update(title=title, date=clean_date(d.get("date")), summary=str(d.get("summary") or "").strip()[:400],
-                    tags=clean_tags(d.get("tags"), known))
-        seo_fields(d, post)
+                    tags=clean_tags(d.get("tags"), known), **seo)
         if d.get("publish"):
             post["status"] = "published"
         write_text(self.post_md(slug), md)
+        if old is not None and old.exists():
+            old.unlink()
         self.normalize_blog()
         self.save_cfg()
         self.build()
@@ -4370,7 +4415,7 @@ class WikiMixin:
             intro_md = read_text(self.wsec_md(s["slug"]))
             files[self.wsec_rel(s["slug"], c)] = self.render_section(c, s, intro_md)
             entries.append({"t": s["title"], "s": "Section", "u": self.wsec_rel(s["slug"], c), "d": s.get("description", ""),
-                            "x": plain_text(Markdown("").render(intro_md))[:2000]})
+                            "x": plain_text(Markdown("", self.wiki_resolver(c)).render(intro_md))[:2000]})
             for a in wiki_published(s):
                 files[self.wart_rel(s["slug"], a["slug"], c)] = self.render_article(c, s, a, read_text(self.wart_md(s["slug"], a["slug"])))
                 entries.append({"t": a["title"], "s": s["title"], "u": self.wart_rel(s["slug"], a["slug"], c),
@@ -5117,7 +5162,7 @@ class LibraryMixin:
                 raise ApiError("This story has chapters, so it cannot become a single piece. Delete the chapters first.")
             s["kind"] = d["kind"]
         if "genres" in d:
-            known = {g for st in self.cfg["library"]["stories"] for g in st.get("genres", [])}
+            known = {g for st in self.cfg["library"]["stories"] if st is not s for g in st.get("genres", [])}
             s["genres"] = clean_tags(d.get("genres"), known, limit=8)
         if "draft" in d:
             s["draft"] = bool(d["draft"])
@@ -5305,6 +5350,13 @@ def detect_import(path):
 IMPORT_RENAMES = {}
 
 
+def src_slug(rec):
+    """The file or folder name a record in the source's settings points at, or "" when it is not a plain
+    name. The settings come with the folder being imported, so ../../notes or /home/me is not followed."""
+    slug = str(rec.get("slug") or "") if isinstance(rec, dict) else ""
+    return slug if slugify(slug) and safe_rel(slug) and "/" not in slug else ""
+
+
 def src_text(path):
     """Read a markdown file from the source, refusing symlinks and anything that is not a file.
     References to assets that were renamed on the way in are rewritten."""
@@ -5469,7 +5521,7 @@ class ImportMixin:
                 pages += 1
         existing = {p["slug"] for p in self.cfg["posts"]}
         for p in scfg.get("posts") if isinstance(scfg.get("posts"), list) else []:
-            if not isinstance(p, dict) or not slugify(str(p.get("slug", ""))):
+            if not src_slug(p):
                 continue
             self.enable_module("blog")
             slug = base = slugify(p["slug"])
@@ -5479,8 +5531,8 @@ class ImportMixin:
                 n += 1
             existing.add(slug)
             published = p.get("status") == "published"
-            text = src_text(meta / ("posts" if published else "drafts") / (p["slug"] + ".md")) or \
-                src_text(meta / ("drafts" if published else "posts") / (p["slug"] + ".md"))
+            text = src_text(meta / ("posts" if published else "drafts") / (src_slug(p) + ".md")) or \
+                src_text(meta / ("drafts" if published else "posts") / (src_slug(p) + ".md"))
             rec = {"slug": slug, "title": str(p.get("title") or title_from_name(slug)), "date": clean_date(p.get("date")),
                    "summary": str(p.get("summary") or ""), "tags": clean_tags(p.get("tags")),
                    "status": "published" if published else "draft"}
@@ -5503,7 +5555,7 @@ class ImportMixin:
             return 0
         for f in sorted(src_dir.glob("*.md")):
             if f.is_file() and not f.is_symlink() and not f.name.startswith("."):
-                write_text(dest_dir / f.name, read_text(f))
+                write_text(dest_dir / f.name, src_text(f))
                 n += 1
         return n
 
@@ -5522,13 +5574,13 @@ class ImportMixin:
             write_text(self.wiki_home_md(), text)
         secs = arts = 0
         for sec in scfg.get("sections") if isinstance(scfg.get("sections"), list) else []:
-            if not isinstance(sec, dict) or not slugify(str(sec.get("slug", ""))):
+            if not src_slug(sec):
                 continue
             old = slugify(sec["slug"])
             new = self.unique_section_slug(old)
             if new != old:
                 report["notes"].append("Wiki section %s was renamed to %s because the name was taken." % (old, new))
-            self._copy_tree_md(meta / "sections" / sec["slug"], self.wsec_dir(new))
+            self._copy_tree_md(meta / "sections" / src_slug(sec), self.wsec_dir(new))
             rec = {"slug": new, "title": str(sec.get("title") or title_from_name(new)), "description": str(sec.get("description") or ""),
                    "articles": []}
             for a in sec.get("articles") if isinstance(sec.get("articles"), list) else []:
@@ -5562,21 +5614,21 @@ class ImportMixin:
             write_text(self.lib_home_md(), text)
         pages = 0
         for p in scfg.get("pages") if isinstance(scfg.get("pages"), list) else []:
-            if isinstance(p, dict) and slugify(str(p.get("slug", ""))):
+            if src_slug(p):
                 new = self._new_page_slug(slugify(p["slug"]))
                 self.cfg["pages"].append({"slug": new, "title": str(p.get("title") or title_from_name(new)), "show_title": True,
                                           "description": str(p.get("description") or "")})
-                write_text(self.page_md(new), src_text(meta / "pages" / (p["slug"] + ".md")))
+                write_text(self.page_md(new), src_text(meta / "pages" / (src_slug(p) + ".md")))
                 pages += 1
         stories = chapters = 0
         for st in scfg.get("stories") if isinstance(scfg.get("stories"), list) else []:
-            if not isinstance(st, dict) or not slugify(str(st.get("slug", ""))):
+            if not src_slug(st):
                 continue
             old = slugify(st["slug"])
             new = self.unique_story_slug(old)
             if new != old:
                 report["notes"].append("Story %s was renamed to %s because the name was taken." % (old, new))
-            self._copy_tree_md(meta / "stories" / st["slug"], self.story_dir(new))
+            self._copy_tree_md(meta / "stories" / src_slug(st), self.story_dir(new))
             rec = {k: st.get(k) for k in ("title", "subtitle", "author", "status", "kind", "blurb", "cover", "genres", "warnings",
                                           "series", "series_no", "started", "completed", "draft", "description")}
             rec["slug"] = new
@@ -5859,6 +5911,25 @@ def sha256_file(path):
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def move_file(src, dst):
+    """Rename, or copy and delete when the two are on different disks, such as an audio folder that is
+    its own mount. The copy goes in under a hidden name, so nothing picks up half a file."""
+    try:
+        os.replace(src, dst)
+        return
+    except OSError:
+        if not src.is_file():
+            raise
+    tmp = dst.with_name(".%s.%s.tmp" % (dst.name, secrets.token_hex(4)))
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    src.unlink()
 
 
 def install_hint(*pkgs):
@@ -6605,7 +6676,7 @@ class PodcastMixin:
 
     def pod_item(self, c, e, show, base):
         site_url = c["site"]["url"]
-        notes = Markdown(base).render(strip_title_h1(read_text(self.episode_md(e["slug"])), e["title"]))
+        notes = Markdown(base, self.wiki_resolver(c)).render(strip_title_h1(read_text(self.episode_md(e["slug"])), e["title"]))
         desc = (("<p>%s</p>\n" % esc(e["summary"])) if e["summary"] else "") + notes
         if not desc.strip():
             desc = "<p>%s</p>" % esc(e["title"])
@@ -6649,7 +6720,7 @@ class PodcastMixin:
         show = self.pod_show(c)
         base = c["site"]["url"].rstrip("/") + "/"
         eps = [e for e in self.pod_episodes(c) if e["audio"].get("file")]
-        about = Markdown(base).render(read_text(self.pod_intro_md()))
+        about = Markdown(base, self.wiki_resolver(c)).render(read_text(self.pod_intro_md()))
         ch = ['<atom:link href="%s" rel="self" type="application/rss+xml"/>' % xml_attr(self_url)]
         if show["websub"]:
             ch.append('<atom:link href="%s" rel="hub"/>' % xml_attr(WEBSUB_HUB))
@@ -6697,8 +6768,8 @@ class PodcastMixin:
         for f in show["funding"]:
             ch.append('<podcast:funding url="%s">%s</podcast:funding>' % (xml_attr(f["url"]), xml_text(f["text"])))
         items = [self.pod_item(c, e, show, base) for e in eps]
-        return ('<?xml version="1.0" encoding="UTF-8"?>\n<rss version="2.0" %s>\n<channel>\n%s\n%s%s</channel>\n</rss>\n'
-                % (PODCAST_FEED_NS, "\n".join(ch), "\n".join(items), "\n" if items else ""))
+        return xml_ok('<?xml version="1.0" encoding="UTF-8"?>\n<rss version="2.0" %s>\n<channel>\n%s\n%s%s</channel>\n</rss>\n'
+                      % (PODCAST_FEED_NS, "\n".join(ch), "\n".join(items), "\n" if items else ""))
 
     def chapters_json(self, e):
         chs = []
@@ -6778,8 +6849,8 @@ class PodcastMixin:
     def ep_badge(self, e):
         return ' <span class="pod-badge">%s</span>' % ("Trailer" if e["kind"] == "trailer" else "Bonus") if e["kind"] != "full" else ""
 
-    def ep_summary(self, e):
-        return e["summary"] or auto_summary(Markdown("").render(read_text(self.episode_md(e["slug"]))))
+    def ep_summary(self, c, e):
+        return e["summary"] or auto_summary(Markdown("", self.wiki_resolver(c)).render(read_text(self.episode_md(e["slug"]))))
 
     def player_html(self, c, e, prefix):
         a = e.get("audio") or {}
@@ -6807,7 +6878,7 @@ class PodcastMixin:
             num = '<span class="pod-num">%s</span> ' % esc(label) if label else ""
             title = '<h3><a href="%s">%s%s</a>%s</h3>\n' % (href, num, esc(e["title"]), self.ep_badge(e))
             meta = self.ep_meta_line(e) + "\n"
-            summary = "" if style == "archive" else self.ep_summary(e)
+            summary = "" if style == "archive" else self.ep_summary(c, e)
             summ = '<p class="pod-summary">%s</p>\n' % esc(summary) if summary else ""
             if featured:
                 img = card_image(e.get("art") or show["image"], prefix)
@@ -7102,6 +7173,11 @@ class PodcastMixin:
         if c["podcast"]["show"]["media_mode"] == "host":
             plan["exclude"] = [self.pod_base(c) + "audio/"]
             plan["before"] = lambda: self.pod_send_media(dry)
+        else:
+            line = "/" + self.pod_base(c) + "audio/"
+            if dep.get("method") == "git" and line in without_marked(read_text(self.root / ".gitignore")):
+                plan["before"] = lambda: job_say("Warning: .gitignore lists %s, so the audio the feed points at is not "
+                                                 "pushed. Remove that line to send it." % line)
         plan["after"] = lambda: self.pod_after_publish()
         return plan
 
@@ -7244,8 +7320,8 @@ class PodcastMixin:
         ping = None
         if show["ping"] and live and not show["block"] and show["last_ping"].get("hash") != feed_hash:
             ping = self.pod_ping(feed_url, feed_hash)
-        if show["websub"] and live and show["last_ping"].get("websub") != feed_hash:
-            self.pod_websub(feed_url)
+        notified = (show["websub"] and live and show["last_ping"].get("websub") != feed_hash
+                    and self.pod_websub(feed_url))
         with LOCK:
             s = self.cfg["podcast"]["show"]
             s["verified"] = (s["verified"] + newly)[-3000:]
@@ -7253,7 +7329,7 @@ class PodcastMixin:
                 s["live_seen"] = now_when().isoformat()
             if ping is not None:
                 s["last_ping"] = ping
-            if show["websub"] and live:
+            if notified:
                 s["last_ping"]["websub"] = feed_hash
             if not s["feed_lock"]:
                 s["feed_lock"] = feed_url
@@ -7283,17 +7359,22 @@ class PodcastMixin:
         except (urllib.error.URLError, OSError, ValueError) as e:
             message = str(getattr(e, "reason", e))
         job_say(("Pinged Podcast Index: %s" if ok else "Warning: the Podcast Index ping failed: %s") % message)
-        return {"at": now_when().isoformat(), "ok": ok, "message": message, "hash": feed_hash}
+        # Only a ping that arrived counts for this version of the feed, so a failed one goes again next time.
+        return {"at": now_when().isoformat(), "ok": ok, "message": message, "hash": feed_hash if ok else "",
+                "websub": self.cfg["podcast"]["show"]["last_ping"].get("websub", "")}
 
     def pod_websub(self, feed_url):
+        """Tell the WebSub hub the feed changed. True when it took the notice."""
         data = ("hub.mode=publish&hub.url=" + quote(feed_url, safe="")).encode("ascii")
         req = urllib.request.Request(WEBSUB_HUB, data=data, headers={"User-Agent": "%s (self-hosted podcast feed)" % APP,
                                                                        "Content-Type": "application/x-www-form-urlencoded"})
         try:
             with urllib.request.urlopen(req, timeout=20) as r:
                 job_say("Notified the WebSub hub (HTTP %d)." % r.status)
+            return True
         except (urllib.error.URLError, OSError, ValueError) as e:
             job_say("Warning: the WebSub hub did not take the notice: %s" % getattr(e, "reason", e))
+            return False
 
     # ---- feed URL lock
     def pod_feed_moved(self, old_cfg):
@@ -7343,7 +7424,7 @@ class PodcastMixin:
             dest.mkdir(parents=True, exist_ok=True)
             for f in src.iterdir():
                 if f.is_file() and not f.is_symlink() and not (dest / f.name).exists():
-                    os.replace(f, dest / f.name)
+                    move_file(f, dest / f.name)
             try:
                 src.rmdir()
             except OSError:
@@ -7498,7 +7579,7 @@ class PodcastMixin:
     def youtube_text(self, e, md):
         """Title, a plain-text description and chapter times, for pasting into YouTube Studio."""
         base = (self.cfg["site"].get("url") or "").rstrip("/") + "/"
-        notes = html_to_text(Markdown(base).render(strip_title_h1(md, e["title"])))
+        notes = html_to_text(Markdown(base, self.wiki_resolver(self.cfg)).render(strip_title_h1(md, e["title"])))
         lines = [e["title"], ""]
         if e["summary"]:
             lines += [e["summary"], ""]
@@ -7524,6 +7605,7 @@ class PodcastMixin:
         chapters = clean_chapters(d.get("chapters")) if "chapters" in d else (ep["chapters"] if ep else [])
         if chapters and chapters[0]["start"] != 0:
             raise ApiError("The first chapter has to start at 0:00.")
+        seo = seo_fields(d, {})  # can refuse the save, so it comes before anything changes
         wanted = slugify(str(d.get("new_slug") or "")) or slugify(title) or "episode"
         taken = {e["slug"] for e in eps if e is not ep}
         slug, n = wanted, 2
@@ -7554,7 +7636,7 @@ class PodcastMixin:
         if "duration" in d and not ep["audio"].get("probed"):
             t = parse_clock(d.get("duration"))
             ep["duration"] = int(round(t)) if t is not None else 0
-        seo_fields(d, ep)
+        ep.update(seo)
         if d.get("publish"):
             ep["status"] = "published"
         if "markdown" in d or not self.episode_md(slug).exists():
@@ -7597,7 +7679,13 @@ class PodcastMixin:
             raise ApiError("The transcript must be UTF-8 text.")
         cues = parse_transcript(text, ext)
         stem = Path(e["audio"]["file"]).stem if e["audio"].get("file") else ("episode-%s" % slug)
-        fname = re.sub(r"[^a-z0-9-]+", "-", stem.lower()).strip("-") + ext
+        stem = re.sub(r"[^a-z0-9-]+", "-", stem.lower()).strip("-")
+        # Another episode may hold this name, for example one that was renamed after its upload.
+        taken = {(x.get("transcript") or {}).get("file") for x in self.cfg["podcast"]["episodes"] if x is not e}
+        fname, n = stem + ext, 2
+        while fname in taken:
+            fname = "%s-%d%s" % (stem, n, ext)
+            n += 1
         folder = self.transcript_dir()
         old = (e.get("transcript") or {}).get("file")
         if old and old != fname:
@@ -7699,12 +7787,16 @@ class PodcastMixin:
         if old and old != original.name:
             stale = self.incoming_dir() / old
             if stale.is_file():
-                stale.unlink()
+                try:
+                    stale.unlink()
+                except OSError:
+                    pass  # Windows keeps a file ffmpeg is reading; the next start clears it
         e["media"] = {"state": "queued", "message": "", "log": [], "original": original.name,
                       "name": str(name or "")[:200]}
         self.save_cfg()
         site = self
-        media_queue("Processing audio for \"%s\"" % e["title"], lambda: site.pod_process(slug), episode=slug)
+        media_queue("Processing audio for \"%s\"" % e["title"], lambda: site.pod_process(slug, original.name),
+                    episode=slug)
         return {"started": True, "episode": e}
 
     def retry_audio(self, slug):
@@ -7730,8 +7822,17 @@ class PodcastMixin:
                 w.build()
             return e
 
-    def pod_process(self, slug):
-        """Probe, decide, encode when asked, measure and place one upload. Runs on the media job."""
+    def pod_replaced(self, slug, upload):
+        """True when the episode is no longer waiting for this upload: a newer one took its place, or
+        an earlier job already dealt with it."""
+        with LOCK:
+            w = CURRENT["site"] if CURRENT["site"] is not None and CURRENT["site"].root == self.root else self
+            e = w.find_episode(slug)
+            return e is not None and e["media"].get("original") != upload
+
+    def pod_process(self, slug, upload=None):
+        """Probe, decide, encode when asked, measure and place one upload. Runs on the media job.
+        upload is the file the job was queued for."""
         with LOCK:
             e = self.find_episode(slug)
             if e is None:
@@ -7739,11 +7840,15 @@ class PodcastMixin:
             ep = copy.deepcopy(e)
             show = copy.deepcopy(self.cfg["podcast"]["show"])
             c = copy.deepcopy(self.cfg)
-        original = self.incoming_dir() / ep["media"]["original"]
+        upload = upload or ep["media"].get("original") or ""
+        if self.pod_replaced(slug, upload):
+            media_say("Nothing to do: this upload was replaced or is already processed.")
+            return
+        original = self.incoming_dir() / upload
         log = []
         self.pod_media_update(slug, state="processing", message="", log=[])
         out = None
-        encoding = False
+        encoding = placed = False
         try:
             if not original.is_file():
                 raise ApiError("The uploaded file is gone. Upload the audio again.")
@@ -7782,10 +7887,12 @@ class PodcastMixin:
                 cur = w.find_episode(slug)
                 if cur is None:
                     raise ApiError("The episode was deleted while its audio was processed.")
+                if cur["media"].get("original") != upload:
+                    raise ApiError("A newer upload took this one's place.")
                 folder = w.audio_dir()
                 folder.mkdir(parents=True, exist_ok=True)
                 name = w.audio_name(cur, ext)
-                os.replace(result, folder / name)
+                move_file(result, folder / name)
                 audio = {"file": name, "bytes": size, "type": AUDIO_TYPES[ext], "kbps": final["kbps"] or info["kbps"],
                          "channels": final["channels"] or info["channels"],
                          "sample_rate": final["sample_rate"] or info["sample_rate"], "codec": final["codec"],
@@ -7800,16 +7907,25 @@ class PodcastMixin:
                 cur["audio"], cur["duration"] = audio, dur
                 cur["media"] = {"state": "ready", "message": "" if final.get("probed") else
                                 "Length unknown without ffprobe: type it in.", "log": log[-80:], "original": "", "name": ""}
+                placed = True
                 w.save_cfg()
                 w.build()
-        except ApiError as err:
+        except Exception as err:
             if out is not None and out.exists():
                 out.unlink()
+            if placed:
+                raise  # the audio is in place; it was the site build that failed
+            if self.pod_replaced(slug, upload):
+                media_say("Dropped: a newer upload took this one's place.")
+                return
+            # Anything unexpected counts as a failure too, a full disk for one. Otherwise the episode
+            # would say Processing until the next restart.
+            why = str(err) if isinstance(err, ApiError) else "%s: %s" % (type(err).__name__, err)
             fallback = ""
             if encoding and original.is_file() and sniff_audio(original):
                 fallback = self.pod_fallback(slug, original, log)
-            log.append("Stopped: %s" % err)
-            self.pod_media_update(slug, state="failed", message=str(err) + fallback, log=log[-80:], build=True)
+            log.append("Stopped: %s" % why)
+            self.pod_media_update(slug, state="failed", message=why + fallback, log=log[-80:], build=True)
             raise
         finally:
             self._lufs = None
@@ -7864,13 +7980,20 @@ class PodcastMixin:
             code, lines = run_ffmpeg(base + ["-i", str(src.resolve()), "-map", "0:a:0", "-af",
                                              "loudnorm=%s:print_format=json" % target, "-f", "null", "-"], log)
             stats = loudnorm_json(lines)
-            if code != 0 or not stats:
+            try:
+                nums = [stats[k] for k in ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")]
+                silent = not all(abs(float(x)) < 100 for x in nums)  # silence measures as -inf
+            except (KeyError, TypeError, ValueError):
+                nums = []
+            if code != 0 or not nums:
                 raise ApiError("ffmpeg could not measure the loudness (exit code %d)." % code)
-            af = ["-af", "loudnorm=%s:measured_I=%s:measured_TP=%s:measured_LRA=%s:measured_thresh=%s:offset=%s:"
-                         "linear=true:print_format=json" % (target, stats["input_i"], stats["input_tp"],
-                                                            stats["input_lra"], stats["input_thresh"],
-                                                            stats["target_offset"])]
-            media_say("Measured %s LUFS; normalizing to -16 (pass 2 of 2)..." % stats["input_i"])
+            if silent:
+                media_say("The recording is silent, so there is no loudness to normalize.")
+                normalize = False
+            else:
+                af = ["-af", "loudnorm=%s:measured_I=%s:measured_TP=%s:measured_LRA=%s:measured_thresh=%s:offset=%s:"
+                             "linear=true:print_format=json" % tuple([target] + nums)]
+                media_say("Measured %s LUFS; normalizing to -16 (pass 2 of 2)..." % nums[0])
         inputs = ["-i", str(src.resolve())]
         maps = ["-map", "0:a:0"]
         extra = []
@@ -8005,7 +8128,7 @@ class PodcastMixin:
                         % (len(unused), "\n".join(unused[:40]) + ("\n..." if len(unused) > 40 else ""))}
         what = "Testing the media host" if kind == "test" else "Removing unused audio from the media host"
         with JOB_LOCK:
-            JOB.update(running=True, ok=None, what=what, lines=[], proc=None, cancel=False,
+            JOB.update(running=True, ok=None, what=what, lines=[], base=0, proc=None, cancel=False,
                        started=datetime.datetime.now().isoformat(" ", "seconds"))
         job_say("%s (%s) at %s" % (what, dep["method"], JOB["started"]))
 
@@ -8213,7 +8336,8 @@ class Site(ImportMixin, BlogMixin, WikiMixin, LibraryMixin, PodcastMixin, SiteBa
 DEPLOY_METHODS = ("rsync", "sftp", "ftp", "ftps", "git", "folder")
 PASSWORD_ENV = APP.upper() + "_PASSWORD"
 PUBLISH_DOTFILES = (".htaccess", ".well-known")
-JOB = {"running": False, "ok": None, "what": "", "lines": [], "started": "", "proc": None, "cancel": False}
+# base counts the log lines already dropped from the front, so a reader's position stays right.
+JOB = {"running": False, "ok": None, "what": "", "lines": [], "base": 0, "started": "", "proc": None, "cancel": False}
 JOB_LOCK = threading.Lock()
 
 _CTRL = re.compile(r"[\x00-\x1f\x7f]")
@@ -8339,7 +8463,10 @@ def mirror_path_is_dangerous(path):
 def job_say(line):
     with JOB_LOCK:
         JOB["lines"].append(str(line).rstrip("\r\n"))
-        del JOB["lines"][:-800]
+        extra = len(JOB["lines"]) - 800
+        if extra > 0:
+            del JOB["lines"][:extra]
+            JOB["base"] += extra
 
 
 def job_status(since=0):
@@ -8349,7 +8476,7 @@ def job_status(since=0):
         since = 0
     with JOB_LOCK:
         return {"running": JOB["running"], "ok": JOB["ok"], "what": JOB["what"],
-                "total": len(JOB["lines"]), "lines": JOB["lines"][since:]}
+                "total": JOB["base"] + len(JOB["lines"]), "lines": JOB["lines"][max(0, since - JOB["base"]):]}
 
 
 def job_cancelled():
@@ -8384,6 +8511,7 @@ def run_stream(cmd, env=None, cwd=None):
             job_say(line)
         return p.wait()
     finally:
+        p.stdout.close()
         with JOB_LOCK:
             JOB["proc"] = None
         if job_cancelled():
@@ -8486,8 +8614,13 @@ def stage(site, files):
     base = site.meta / "staging"
     base.mkdir(parents=True, exist_ok=True)
     for old in base.iterdir():
-        # Only one publish runs at a time, so anything here is left over from a crash.
-        if old.is_dir() and not old.is_symlink():
+        # Left over from a crash, unless it is younger than a day: another copy of the tool, such as
+        # a cron job next to the open editor, may be publishing from it right now.
+        try:
+            stale = old.is_dir() and not old.is_symlink() and time.time() - old.stat().st_mtime > 86400
+        except OSError:
+            continue
+        if stale:
             shutil.rmtree(old, ignore_errors=True)
     tmp = Path(tempfile.mkdtemp(prefix="publish-", dir=str(base)))
     kept, copied = [], 0
@@ -8850,6 +8983,20 @@ def git_cmd(*args):
             "-c", "protocol.ext.allow=never", "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=60"] + list(args)
 
 
+GIT_MARK = "# Added by the Publish panel, since this folder is published somewhere else:"
+
+
+def without_marked(text):
+    """The lines of a .gitignore minus the folders an earlier publish left out under GIT_MARK."""
+    out, skip = [], False
+    for line in text.rstrip("\n").split("\n"):
+        if skip or line == GIT_MARK:
+            skip = line == GIT_MARK
+            continue
+        out.append(line)
+    return out
+
+
 def deploy_git(site, dep, password, dry, exclude=()):
     if not shutil.which("git"):
         raise ApiError("git is not installed on this machine.")
@@ -8865,20 +9012,25 @@ def deploy_git(site, dep, password, dry, exclude=()):
             raise ApiError("git init failed.")
     ignore = site.root / ".gitignore"
     current = read_text(ignore)
+    lines = without_marked(current)
     if dep.get("include_sources"):
+        lines = [x for x in lines if x.strip() != META_DIR + "/"]  # there from when they were left out
         wanted = [META_DIR + "/secret.json", META_DIR + "/secret.json.tmp", META_DIR + "/published.json",
                   META_DIR + "/media-secret.json", META_DIR + "/staging/", META_DIR + "/podcast/incoming/"]
     else:
         wanted = [META_DIR + "/"]
-    wanted += ["/" + e.strip("/") + "/" for e in exclude]
-    add = [w for w in wanted if w not in current.split("\n")]
-    if add:
-        write_text(ignore, (current.rstrip("\n") + "\n" if current.strip() else "") + "\n".join(add) + "\n")
-    run_stream(git_cmd("rm", "-r", "-q", "--cached", "--ignore-unmatch", META_DIR + "/secret.json",
-                       META_DIR + "/media-secret.json"), cwd=root, env=env)
+    lines += [w for w in wanted if w not in lines]
     for e in exclude:
-        # Ignoring a folder does not untrack files already committed, so take them out of the index.
-        run_stream(git_cmd("rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", e.strip("/")), cwd=root, env=env)
+        if "/" + e.strip("/") + "/" not in lines:
+            lines += [GIT_MARK, "/" + e.strip("/") + "/"]
+    text = "\n".join(lines).strip("\n") + "\n"
+    if text != current:
+        write_text(ignore, text)
+    # Ignoring a file does not untrack one already committed, so take them out of the index. -f, since
+    # an earlier dry run may have staged another version; with --cached the files on disk are not touched.
+    private = [META_DIR + "/secret.json", META_DIR + "/media-secret.json"] if dep.get("include_sources") else [META_DIR]
+    for e in private + [e.strip("/") for e in exclude]:
+        run_stream(git_cmd("rm", "-r", "-f", "-q", "--cached", "--ignore-unmatch", "--", e), cwd=root, env=env)
     if run_stream(git_cmd("add", "-A"), cwd=root, env=env) != 0:
         raise ApiError("git add failed.")
     if dry:
@@ -9033,7 +9185,9 @@ def test_deploy(site, dep, password):
     elif method == "folder":
         dest = Path(dep["path"]).expanduser()
         job_say("%s: %s" % (dest, "exists" if dest.is_dir() else "does not exist yet, it will be created"))
-        parent = dest if dest.is_dir() else dest.parent
+        parent = dest
+        while not parent.is_dir() and parent != parent.parent:
+            parent = parent.parent  # a publish creates every missing folder on the way
         if not os.access(str(parent), os.W_OK):
             raise ApiError("No permission to write to %s" % parent)
         job_say("Writable.")
@@ -9080,7 +9234,7 @@ def start_publish(site, d, dry=False, test=False):
         raise ApiError(problem)
     what = "Testing the connection" if test else ("Dry run" if dry else "Publishing")
     with JOB_LOCK:
-        JOB.update(running=True, ok=None, what=what, lines=[], proc=None, cancel=False,
+        JOB.update(running=True, ok=None, what=what, lines=[], base=0, proc=None, cancel=False,
                    started=datetime.datetime.now().isoformat(" ", "seconds"))
     job_say("%s (%s) at %s" % (what, dep["method"], JOB["started"]))
     if problem:
@@ -9173,6 +9327,8 @@ def open_site(path, confirm=False, setup=None):
         if not isinstance(setup, dict):
             PENDING["folder"] = str(root)
             return {"needs_setup": True, "folder": str(root)}
+        if str(setup.get("import") or "").strip():
+            detect_import(setup["import"])  # refuses a wrong path here, before the new site is written
         try:
             root.mkdir(parents=True, exist_ok=True)
         except OSError as e:
@@ -9639,7 +9795,19 @@ class Handler(BaseHTTPRequestHandler):
                     threading.Thread(target=SERVER["httpd"].shutdown, daemon=True).start()
                     return
                 with LOCK:
-                    result = api(method, route, parts.query, self)
+                    site = CURRENT["site"]
+                    if site is not None and method != "GET" and route != "preview":
+                        site.undo = copy.deepcopy(site.cfg)
+                    try:
+                        result = api(method, route, parts.query, self)
+                    except ApiError:
+                        # Refused halfway: forget what it had already set, unless it got as far as saving.
+                        if site is not None and site.undo is not None:
+                            site.cfg = site.undo
+                        raise
+                    finally:
+                        if site is not None:
+                            site.undo = None
                 return self.send_json(result)
             return self.send_text(404, "Not found")
         except ApiError as e:
@@ -9952,8 +10120,21 @@ function toast(msg, kind) {
   toast.t = setTimeout(() => { t.className = ""; }, kind === "bad" ? 5000 : 3200);
 }
 
+// One save at a time. Without this, a second click or Ctrl+S held down sent a new item again before
+// the first answer came back, and each one became its own copy. What is typed while a save is on its
+// way is not part of it, so the unsaved mark comes back.
+let saveBusy = false, edits = 0;
+function oneSave(fn) {
+  return async (...args) => {
+    if (saveBusy) { toast("Still saving. Try again in a moment."); return false; }
+    saveBusy = true;
+    const seen = edits;
+    try { return await fn(...args); }
+    finally { saveBusy = false; if (edits !== seen) setDirty(true); }
+  };
+}
 function setDirty(v) { dirty = v; $("#dirty").hidden = !v; }
-function markDirty() { setDirty(true); countWords(); schedulePreview(); }
+function markDirty() { edits += 1; setDirty(true); countWords(); schedulePreview(); }
 async function guard() { return !dirty || window.confirm("You have unsaved changes. Discard them?"); }
 function slugify(s) {
   return s.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80);
@@ -10145,7 +10326,7 @@ function previewPayload() {
       new_slug: $("#c-slug").value, title: $("#c-title").value, date: $("#c-date").value, note: $("#c-note").value, markdown: md() };
     case "css": return { view: "css", target: $("#css-target").value, css: themeCss($("#css").value), layouts: layoutVals() };
     case "settings": return { view: "settings", target: "home", site: readSettings() };
-    case "menu": return { view: "menu", target: "home", nav: S.nav };
+    case "menu": return { view: "menu", target: "home", nav: menuItems };
     case "episode": return Object.assign({ view: "episode" }, epPayload());
     case "show": return { view: "podcasthome", markdown: md(), show: readShow() };
     case "dirs": return { view: "dirs", target: "podcast:" };
@@ -10153,11 +10334,14 @@ function previewPayload() {
   return null;
 }
 
+let previewNo = 0;
 async function renderPreview() {
   const p = previewPayload();
   if (!p) return;
+  const no = ++previewNo;
   try {
     const r = await api("POST", "preview", p);
+    if (no !== previewNo) return;  // a newer one is on its way or already shown
     const f = $("#preview");
     let y = 0;
     try { y = f.contentWindow.scrollY || 0; } catch (e) { y = 0; }
@@ -10313,7 +10497,7 @@ async function openPage(slug) {
   renderPreview();
 }
 
-async function savePage() {
+const savePage = oneSave(async () => {
   try {
     const r = await api("PUT", "pages/" + enc(view.slug), Object.assign({ title: $("#g-title").value, show_title: $("#g-show").checked,
       new_slug: $("#g-slug").value, markdown: $("#md").value }, seoVals()));
@@ -10323,7 +10507,7 @@ async function savePage() {
     await refresh();
     toast("Saved");
   } catch (e) { toast(e.message, "bad"); }
-}
+});
 
 async function deletePage() {
   if (!window.confirm("Delete this page? Its markdown is moved to the trash folder.")) return;
@@ -10355,10 +10539,10 @@ async function openLanding(mod) {
   renderPreview();
 }
 
-async function saveLanding() {
+const saveLanding = oneSave(async () => {
   try { await api("PUT", LANDING_API[view.mod], { markdown: $("#md").value }); setDirty(false); toast("Saved"); }
   catch (e) { toast(e.message, "bad"); }
-}
+});
 
 /* ---------- blog posts ---------- */
 const POST_TPL = `
@@ -10445,7 +10629,7 @@ function syncPost(p) {
   $("#p-delete").hidden = !view.slug;
 }
 
-async function savePost(publish) {
+const savePost = oneSave(async (publish) => {
   try {
     const r = await api("POST", "posts", Object.assign({ orig_slug: view.slug, new_slug: $("#p-slug").value, title: $("#p-title").value,
       date: $("#p-date").value, summary: $("#p-summary").value, tags: $("#p-tags").value, markdown: $("#md").value, publish }, seoVals()));
@@ -10458,7 +10642,7 @@ async function savePost(publish) {
     renderTagPick();
     toast(publish ? "Published" : "Saved");
   } catch (e) { toast(e.message, "bad"); }
-}
+});
 
 async function unpublishPost() {
   try { const r = await api("POST", "posts/" + enc(view.slug) + "/unpublish"); await refresh(); syncPost(r.post); toast("Moved back to drafts"); }
@@ -10578,7 +10762,7 @@ async function saveArtOrder(list, sec) {
   } catch (e) { toast(e.message, "bad"); }
 }
 
-async function saveSection() {
+const saveSection = oneSave(async () => {
   try {
     const r = await api("PUT", "sections/" + enc(view.slug), { title: $("#s-title").value, new_slug: $("#s-slug").value,
       description: $("#s-desc").value, markdown: $("#md").value });
@@ -10589,7 +10773,7 @@ async function saveSection() {
     sectionRows();
     toast("Saved");
   } catch (e) { toast(e.message, "bad"); }
-}
+});
 
 async function moveSection(dir) {
   try { await api("POST", "sections/" + enc(view.slug) + "/move", { dir }); await refresh(); sectionRows(); schedulePreview(); }
@@ -10645,7 +10829,7 @@ function syncArticle() {
   $("#a-down").disabled = i < 0 || i >= s.articles.length - 1;
 }
 
-async function saveArticle() {
+const saveArticle = oneSave(async () => {
   try {
     const r = await api("POST", "articles", { section: $("#a-sec").value, orig_section: view.sec || "", orig_slug: view.slug || "",
       new_slug: $("#a-slug").value, title: $("#a-title").value, description: $("#a-desc").value, draft: $("#a-draft").checked, markdown: $("#md").value });
@@ -10657,7 +10841,7 @@ async function saveArticle() {
     syncArticle();
     toast(r.article.draft ? "Saved as draft" : "Saved");
   } catch (e) { toast(e.message, "bad"); }
-}
+});
 
 async function moveArticle(dir) {
   const list = section(view.sec).articles.map((a) => a.slug);
@@ -10818,7 +11002,7 @@ async function saveChOrder(list, st) {
   } catch (e) { toast(e.message, "bad"); }
 }
 
-async function saveStory() {
+const saveStory = oneSave(async () => {
   const body = storyPayload();
   delete body.view;
   Object.assign(body, { new_slug: $("#t-slug").value, draft: $("#t-draft").checked, started: $("#t-started").value, completed: $("#t-completed").value });
@@ -10831,7 +11015,7 @@ async function saveStory() {
     syncStory();
     toast("Saved");
   } catch (e) { toast(e.message, "bad"); }
-}
+});
 
 async function moveStory(dir) {
   try { await api("POST", "stories/" + enc(view.slug) + "/move", { dir }); await refresh(); syncStory(); schedulePreview(); }
@@ -10892,7 +11076,7 @@ function syncChapter() {
   $("#c-down").disabled = i < 0 || i >= s.chapters.length - 1;
 }
 
-async function saveChapter() {
+const saveChapter = oneSave(async () => {
   try {
     const r = await api("POST", "chapters", { story: $("#c-story").value, orig_story: view.story || "", orig_slug: view.slug || "",
       new_slug: $("#c-slug").value, title: $("#c-title").value, date: $("#c-date").value, note: $("#c-note").value,
@@ -10905,7 +11089,7 @@ async function saveChapter() {
     syncChapter();
     toast(r.chapter.draft ? "Saved as draft" : "Saved, " + fmt(r.chapter.words) + " words");
   } catch (e) { toast(e.message, "bad"); }
-}
+});
 
 async function moveChapter(dir) {
   const list = story(view.story).chapters.map((c) => c.slug);
@@ -10969,13 +11153,12 @@ function renderMenu() {
     if (n.type === "link") mk("Remove", false, () => { menuItems.splice(i, 1); renderMenu(); markDirty(); });
     box.appendChild(row);
   });
-  S.nav = menuItems;
 }
 
-async function saveMenu() {
+const saveMenu = oneSave(async () => {
   try { const r = await api("PUT", "nav", { nav: menuItems }); menuItems = r.nav; setDirty(false); await refresh(); renderMenu(); toast("Menu saved"); }
   catch (e) { toast(e.message, "bad"); }
-}
+});
 
 /* ---------- text size settings ---------- */
 const TEXT_TPL = `
@@ -11218,9 +11401,9 @@ async function openCss() {
   $("#css").addEventListener("input", markDirty);
   themeWire();
   $("#css-target").addEventListener("change", renderPreview);
-  $("#css-save").addEventListener("click", async () => {
+  $("#css-save").addEventListener("click", oneSave(async () => {
     try { await api("PUT", "css", { css: $("#css").value }); setDirty(false); toast("Saved"); } catch (e) { toast(e.message, "bad"); }
-  });
+  }));
   $("#apply-theme").addEventListener("click", () => {
     const th = S.themes.find((x) => x.id === $("#theme").value);
     if (!window.confirm("Replace the theme variables at the top of your CSS with \"" + th.label + "\"?\n\nEdits inside that top :root block are overwritten. Everything else stays.")) return;
@@ -11634,7 +11817,7 @@ function openSettings() {
   [["search", s.search], ["prose", s.prose]].forEach(([n, v]) => { const r = $("input[name=st-" + n + "][value=" + v + "]"); if (r) r.checked = true; });
   $$("#left fieldset[data-need]").forEach((f) => { f.hidden = !on(f.dataset.need); });
   $$("#left input, #left textarea").forEach((i) => i.addEventListener(i.type === "checkbox" || i.type === "radio" ? "change" : "input", markDirty));
-  $("#st-save").addEventListener("click", async () => {
+  $("#st-save").addEventListener("click", oneSave(async () => {
     try {
       const body = readSettings();
       let r = await api("PUT", "settings", body);
@@ -11644,7 +11827,7 @@ function openSettings() {
       }
       setDirty(false); await refresh(); toast("Saved");
     } catch (e) { toast(e.message, "bad"); }
-  });
+  }));
   renderSide();
   renderPreview();
 }
@@ -11730,7 +11913,7 @@ async function runImport() {
   } catch (e) { toast(e.message, "bad"); }
 }
 
-async function saveStructure() {
+const saveStructure = oneSave(async () => {
   const mods = {};
   ["blog", "wiki", "library", "podcast"].forEach((m) => { mods[m] = { enabled: $("#x-on-" + m).checked, label: $("#x-label-" + m).value }; });
   const home = $("#x-home").value;
@@ -11749,7 +11932,7 @@ async function saveStructure() {
     toast("Structure saved");
     schedulePreview();
   } catch (e) { toast(e.message, "bad"); }
-}
+});
 
 /* ---------- podcast ---------- */
 function pod() { return S.podcast || { episodes: [], check_fails: 0, checklist_done: 0, checklist_total: 8, upload_limit_mb: 2048, next_number: 1 }; }
@@ -12074,7 +12257,7 @@ function syncTranscript(e) {
   $("#e-trup").textContent = t.file ? "Replace transcript" : "Upload .vtt or .srt";
 }
 
-async function saveEpisode(publish) {
+const saveEpisode = oneSave(async (publish) => {
   try {
     const r = await api("POST", "podcast/episodes", Object.assign(epPayload(), { publish }));
     view.slug = r.slug;
@@ -12088,7 +12271,7 @@ async function saveEpisode(publish) {
     toast(publish ? "Published. It goes live with the next publish to the server." : "Saved");
     return true;
   } catch (e) { toast(e.message, "bad"); return false; }
-}
+});
 
 async function unpublishEpisode() {
   try { const r = await api("POST", "podcast/episodes/" + enc(view.slug) + "/unpublish"); await refresh(); syncEpisode(r.episode); toast("Moved back to drafts"); }
@@ -12410,7 +12593,7 @@ async function openShow() {
   renderPreview();
 }
 
-async function saveShow() {
+const saveShow = oneSave(async () => {
   try {
     const info = await api("PUT", "podcast/show", readShow());
     setDirty(false);
@@ -12419,7 +12602,7 @@ async function saveShow() {
     await refresh();
     toast("Show settings saved");
   } catch (e) { toast(e.message, "bad"); }
-}
+});
 
 let mjobTimer = null, mjobSeen = 0;
 async function mediaJob(kind, confirmed) {
@@ -12434,7 +12617,9 @@ async function mediaJob(kind, confirmed) {
     log.textContent = "";
     mjobSeen = 0;
     const poll = async () => {
-      const s = await api("GET", "jobs/publish/status?since=" + mjobSeen);
+      let s;
+      try { s = await api("GET", "jobs/publish/status?since=" + mjobSeen); }
+      catch (e) { mjobTimer = null; toast(e.message, "bad"); return; }
       if (s.lines.length && $("#m-log")) { $("#m-log").textContent += s.lines.join("\n") + "\n"; $("#m-log").scrollTop = $("#m-log").scrollHeight; mjobSeen = s.total; }
       if (s.running) { mjobTimer = setTimeout(poll, 700); return; }
       mjobTimer = null;
@@ -12653,7 +12838,7 @@ async function pubStop() {
   catch (e) { toast(e.message, "bad"); }
 }
 
-async function saveDeploy() {
+const saveDeploy = oneSave(async () => {
   try {
     const body = readDeploy();
     body.password = $("#d-pass").value;
@@ -12663,7 +12848,7 @@ async function saveDeploy() {
     $("#d-pass").placeholder = r.has_password ? "Saved password in use. Type to change it." : "Leave blank to use an SSH key";
     toast("Publish settings saved");
   } catch (e) { toast(e.message, "bad"); }
-}
+});
 
 async function openPublish() {
   const info = await api("GET", "deploy");
@@ -12758,7 +12943,7 @@ function showWelcome() {
 function showSetup(folder) {
   $("#workspace").hidden = true; $("#welcome").hidden = true; $("#setup").hidden = false;
   $("#u-folder").textContent = folder;
-  $("#u-title").value = folder.split("/").filter(Boolean).pop().replace(/[-_]+/g, " ").replace(/^./, (c) => c.toUpperCase());
+  $("#u-title").value = folder.split(/[\\/]/).filter(Boolean).pop().replace(/[-_]+/g, " ").replace(/^./, (c) => c.toUpperCase());
   const sel = $("#u-theme");
   if (!sel.options.length) {
     const groups = {};
@@ -12840,7 +13025,7 @@ def headless_publish(folder):
         return 2
     try:
         site = Site(root)
-        site.load()
+        site.load(tidy=False)
         CURRENT["site"] = site
         if not site.cfg.get("deploy"):
             print("Set up publishing once in the editor (Publish, Save settings) first.", file=sys.stderr)
@@ -12902,7 +13087,7 @@ def main():
         try:
             httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
             break
-        except OSError:
+        except (OSError, OverflowError):  # OverflowError: a port above 65535
             continue
     if httpd is None:
         sys.exit("Could not start the local server.")
